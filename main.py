@@ -36727,9 +36727,9 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "8080"))
     uvicorn.run(app, host="0.0.0.0", port=port)
 
-@app.get("/reset-contact")
+@app.post("/reset-contact")
 def reset_contact(
-    phone: str = "+5215548123885",
+    phone: str = Form(...),
     db: Session = Depends(get_db),
 ):
     """
@@ -36739,6 +36739,13 @@ def reset_contact(
     IMPORTANTE:
     Este endpoint es exclusivamente para pruebas.
     """
+
+    # Destructive test utility: explicitly enabled and restricted to test numbers.
+    allowed = {n.strip() for n in os.getenv("STRUCTURED_FLOW_TEST_NUMBERS", "").split(",") if n.strip()}
+    if os.getenv("ENABLE_STRUCTURED_FLOW_TEST_ENDPOINT", "false").lower() != "true":
+        raise HTTPException(status_code=404, detail="Endpoint de prueba deshabilitado")
+    if str(phone).removeprefix("whatsapp:").strip() not in allowed:
+        raise HTTPException(status_code=403, detail="Sólo se permiten contactos de prueba configurados")
 
     numero = str(
         phone or ""
@@ -36768,6 +36775,15 @@ def reset_contact(
     contact_id = contact.id
 
     try:
+
+        # Remove dependent records before messages, tasks and contact.
+        db.query(manual_control.Origin).filter(manual_control.Origin.message_id.in_(
+            db.query(Message.id).filter(Message.contact_id == contact_id)
+        )).delete(synchronize_session=False)
+        db.query(manual_control.Audit).filter_by(contact_id=contact_id).delete(synchronize_session=False)
+        db.query(manual_control.State).filter_by(contact_id=contact_id).delete(synchronize_session=False)
+        db.query(AdminAlertAttempt).filter_by(contact_id=contact_id).delete(synchronize_session=False)
+
 
         # ----------------------------------------------------
         # 1. EVENTOS CRM

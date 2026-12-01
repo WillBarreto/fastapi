@@ -66,6 +66,25 @@ class Integration(unittest.TestCase):
         m=self.m;m.save_message(self.db,self.contact.id,'incoming','<script>alert(1)</script>')
         response=asyncio.run(m.view_full_conversation(self.contact.phone_number,self.db))
         self.assertIn('&lt;script&gt;',response.body.decode());self.assertNotIn('<script>alert(1)',response.body.decode())
+    def test_reset_is_post_only_and_disabled_by_default(self):
+        m=self.m
+        route=next(r for r in m.app.routes if r.path == '/reset-contact')
+        self.assertEqual(route.methods, {'POST'})
+        with patch.dict(os.environ, {'ENABLE_STRUCTURED_FLOW_TEST_ENDPOINT':'false'}):
+            with self.assertRaises(m.HTTPException) as exc:m.reset_contact(self.contact.phone_number,self.db)
+        self.assertEqual(exc.exception.status_code,404)
+    def test_reset_cleans_new_foreign_keys_only_for_allowed_test_contact(self):
+        m=self.m
+        m.save_message(self.db,self.contact.id,'incoming','synthetic reset')
+        m.manual_control.pause(self.contact.id,'master')
+        with patch.dict(os.environ,{'ENABLE_STRUCTURED_FLOW_TEST_ENDPOINT':'true','STRUCTURED_FLOW_TEST_NUMBERS':self.contact.phone_number}):
+            with self.assertRaises(m.HTTPException) as exc:m.reset_contact('+10000000000',self.db)
+            self.assertEqual(exc.exception.status_code,403)
+            result=m.reset_contact(self.contact.phone_number,self.db)
+        self.assertEqual(result['status'],'contact_deleted')
+        self.assertIsNone(self.db.get(m.manual_control.State,self.contact.id))
+        self.assertEqual(self.db.query(m.manual_control.Audit).filter_by(contact_id=self.contact.id).count(),0)
+
     def test_manual_pause_does_not_unblock_contact(self):
         m=self.m;m.bloquear_contacto(self.db,self.contact,'Test','SPAM','MANUAL_PANEL')
         m.manual_control.pause(self.contact.id,'master')
