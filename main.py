@@ -20,6 +20,9 @@ import unicodedata
 import threading
 import uuid
 import time
+import html
+from manual_control import ManualControl, AutoReplySuppressed
+from panel_security import PanelSecurity
 
 from urllib.parse import quote_plus
 from sqlalchemy.dialects.postgresql import ENUM
@@ -16749,6 +16752,13 @@ def construir_contexto_comercial_desde_contacto(
         "historial_completo_disponible"
     ] = total_mensajes > 0
 
+    try:
+        memoria_manual = json.loads(get_note_value(contact, "MEMORIA_MANUAL_JSON") or "{}")
+        if memoria_manual:
+            contexto = enriquecer_contexto_comercial_con_memoria(contexto, {"exitoso": True, "memoria": memoria_manual})
+    except (ValueError, TypeError):
+        pass
+
     # --------------------------------------------------------
     # VALIDACIÓN FINAL DEL CONTRATO
     # --------------------------------------------------------
@@ -20746,6 +20756,27 @@ class AdminWhatsappState(Base):
         onupdate=lambda: datetime.now(timezone.utc),
     )
 
+manual_control = ManualControl(Base, engine, Contact, Message, ContactFollowUpState)
+panel_security = PanelSecurity(Base, engine)
+
+def _generation_contact(fn):
+    return manual_control.wrap_generation(fn, contact_arg="contact")
+
+
+def _generation_followup(fn):
+    return manual_control.wrap_generation(fn, contact_arg="estado_crm")
+
+
+def _generation_webhook(fn):
+    def resolve(bound):
+        number = bound.get("From", "")
+        if es_numero_admin(number):
+            return None
+        return get_or_create_contact(bound["db"], number).id
+    return manual_control.wrap_generation(fn, number_arg="From", resolver=resolve)
+
+
+
 # ================= MANEJO SEGURO DE LA CREACIÓN DE TABLAS =================
 def setup_database():
     """Configura la base de datos de manera segura"""
@@ -21882,6 +21913,7 @@ def programar_siguiente_followup_crm(
         estado_crm,
     )
 
+@_generation_followup
 def procesar_followup_estado_crm(
     db: Session,
     estado_crm,
@@ -21894,6 +21926,13 @@ def procesar_followup_estado_crm(
     """
 
     if estado_crm is None:
+        return False
+
+    manual_state = manual_control.snapshot(estado_crm.contact_id)
+    if manual_state["paused"] or (manual_state["reconciled_through"] and
+            manual_control.cutoff(db, estado_crm.contact_id) <= manual_state["reconciled_through"]):
+        manual_control.cancel_followups(db, estado_crm.contact_id)
+        db.commit()
         return False
 
     ahora = datetime.now(
@@ -22504,6 +22543,7 @@ def procesar_followup_estado_crm(
         direction="outgoing",
         content=mensaje_followup,
         twilio_sid=twilio_sid,
+        origin="SISTEMA",
     )
 
     estado_crm = (
@@ -22542,6 +22582,7 @@ def procesar_followup_estado_crm(
             else None
         ),
         twilio_sid=twilio_sid,
+        origin="SISTEMA",
     )
 
     programar_siguiente_followup_crm(
@@ -23511,6 +23552,12 @@ def obtener_historial_completo_contacto(
 
 # ================= APLICACIÓN FASTAPI =================
 app = FastAPI(title="WhatsApp Bot CRM", version="1.0.0")
+app.middleware("http")(panel_security.boundary)
+panel_security.mount(app)
+
+@app.on_event("startup")
+def iniciar_seguridad_panel():
+    panel_security.bootstrap()
 
 @app.on_event("startup")
 def iniciar_followup_worker():
@@ -25430,6 +25477,7 @@ def detectar_objecion_presupuesto(
 # PUENTE PRODUCTIVO DEL NUEVO FLUJO ESTRUCTURADO
 # ============================================================
 
+@_generation_contact
 def procesar_mensaje_whatsapp_estructurado_real(
     db: Session,
     contact,
@@ -25486,6 +25534,10 @@ def procesar_mensaje_whatsapp_estructurado_real(
 
     if contact is None:
         resultado_final["error"] = "CONTACTO_NO_DISPONIBLE"
+        return resultado_final
+
+    if not manual_control.automatic_allowed(contact.id, max_message_id):
+        resultado_final["error"] = "AUTO_RESPUESTA_PAUSADA_O_LOTE_OBSOLETO"
         return resultado_final
 
     # ========================================================
@@ -28312,7 +28364,8 @@ def agregar_mensaje_al_buffer_whatsapp(
     }
     
 @app.post("/webhook/whatsapp")
-async def whatsapp_webhook(
+@_generation_webhook
+def whatsapp_webhook(
     From: str = Form(...),
     Body: str = Form(""),
     ButtonText: str = Form(""),
@@ -28544,6 +28597,9 @@ async def whatsapp_webhook(
                 mensaje_entrada,
             )
 
+            if not manual_control.automatic_allowed(contact.id):
+                return {"status": "autoresponse_paused", "message_id": mensaje_guardado.id}
+
             # Un contacto bloqueado no recibe tampoco
             # respuestas de fallback.
             if contacto_esta_bloqueado(
@@ -28619,6 +28675,9 @@ async def whatsapp_webhook(
             "incoming",
             mensaje_entrada,
         )
+
+        if not manual_control.automatic_allowed(contact.id):
+            return {"status": "autoresponse_paused", "message_id": mensaje_guardado.id}
 
         # ====================================================
         # PUERTA DE MODERACIÓN
@@ -29007,7 +29066,12 @@ def get_or_create_contact(db: Session, phone_number: str):
     
     return contact
 
-def save_message(db: Session, contact_id: int, direction: str, content: str, twilio_sid: str = None):
+def save_message(db: Session, contact_id: int, direction: str, content: str, twilio_sid: str = None, origin: str = None, actor: str = None):
+    with manual_control.locked(contact_id):
+        return _save_message(db, contact_id, direction, content, twilio_sid, origin, actor)
+
+
+def _save_message(db: Session, contact_id: int, direction: str, content: str, twilio_sid: str = None, origin: str = None, actor: str = None):
     """Guarda un mensaje en la base de datos"""
     # Usar datetime estándar (la BD guardará en UTC)
     timestamp = datetime.now(timezone.utc)
@@ -29020,6 +29084,8 @@ def save_message(db: Session, contact_id: int, direction: str, content: str, twi
         twilio_sid=twilio_sid
     )
     db.add(message)
+    db.flush()
+    db.add(manual_control.Origin(message_id=message.id, origin=origin or ("USUARIO" if direction == "incoming" else "IA"), actor=actor))
     
     # Actualizar contador de mensajes del contacto
     contact = db.query(Contact).filter(Contact.id == contact_id).first()
@@ -29034,6 +29100,8 @@ def save_message(db: Session, contact_id: int, direction: str, content: str, twi
         timestamp=timestamp,
     )
     
+    if manual_control.snapshot(contact_id)["paused"]:
+        manual_control.cancel_followups(db, contact_id)
     db.commit()
     return message
 
@@ -29997,7 +30065,21 @@ def validar_salida_comercial_prospecto(
 
     return resultado
     
-def enviar_respuesta_twilio(to_number: str, mensaje: str) -> str:
+def enviar_respuesta_twilio(to_number: str, mensaje: str, *, manual: bool = False) -> str:
+    if es_numero_admin(to_number):
+        return _enviar_respuesta_twilio_transporte(to_number, mensaje)
+    number = str(to_number).replace("whatsapp:", "")
+    with SessionLocal() as policy_db:
+        row = policy_db.query(Contact).filter_by(phone_number=number).first()
+        if row is None:
+            raise AutoReplySuppressed("Contacto no registrado para envío")
+        contact_id = row.id
+    return manual_control.guard_send(
+        contact_id, lambda: _enviar_respuesta_twilio_transporte(to_number, mensaje), manual=manual
+    )
+
+
+def _enviar_respuesta_twilio_transporte(to_number: str, mensaje: str) -> str:
     """Envía mensaje de vuelta via Twilio API usando API Key"""
     account_sid = os.getenv("TWILIO_ACCOUNT_SID")
     api_key = os.getenv("TWILIO_API_KEY")
@@ -34122,6 +34204,7 @@ Te muestro nuevamente el menú actualizado:
     resultado_envio = enviar_respuesta_twilio(
         prospecto_to,
         mensaje_para_prospecto,
+        manual=True,
     )
 
     envio_exitoso = str(
@@ -34158,6 +34241,7 @@ Te muestro nuevamente el menú actualizado:
         "outgoing",
         mensaje_para_prospecto,
         twilio_sid,
+        origin="ADMINISTRADOR",
     )
 
     if transicion_crm_cita_confirmada is not None:
@@ -35602,7 +35686,7 @@ async def crm_panel(db: Session = Depends(get_db), page: int = 1, limit: int = 1
                 tipo_clase = "user-message" if msg["tipo"] == "usuario" else "bot-message"
                 icono = "👤" if msg["tipo"] == "usuario" else "🤖"
                 # Pre-procesar el texto para evitar backslashes en f-string
-                texto_seguro = msg["texto"]
+                texto_seguro = html.escape(msg["texto"])
                 html_parts.append(f'''
                     <div class="{tipo_clase}">
                         {icono} {msg["hora"]}: {texto_seguro}
@@ -35730,6 +35814,10 @@ async def view_full_conversation(
         .order_by(Message.timestamp.asc())\
         .all()
     
+    autorespuesta = manual_control.snapshot(contact.id)
+    origenes = dict(db.query(manual_control.Origin.message_id, manual_control.Origin.origin).join(
+        Message, Message.id == manual_control.Origin.message_id).filter(Message.contact_id == contact.id).all())
+
     # Construir HTML en partes para evitar problemas de f-string
     html_parts = []
     
@@ -36058,8 +36146,8 @@ async def view_full_conversation(
             <div class="moderation-status blocked">
                 🚫 CONTACTO BLOQUEADO
                 <div style="font-weight: normal; margin-top: 3px;">
-                    {categoria_moderacion or "SIN_CATEGORÍA"} —
-                    {detalle_bloqueo}
+                    {html.escape(categoria_moderacion or "SIN_CATEGORÍA")} —
+                    {html.escape(detalle_bloqueo)}
                 </div>
             </div>
 
@@ -36114,6 +36202,24 @@ async def view_full_conversation(
         </div>
         """)
 
+    accion_auto = "resume" if autorespuesta["paused"] else "pause"
+    texto_auto = "Activar autorespuesta" if autorespuesta["paused"] else "Apagar autorespuesta"
+    estado_auto = "Apagada · atención manual" if autorespuesta["paused"] else "Activa"
+    html_parts.append(f"""
+        <div class="moderation-bar">
+          <div><strong>Autorespuesta: {estado_auto}</strong><br>
+          <small>Activar analiza el historial y no envía un mensaje. No recupera chats de otro número.</small>
+          <div>{html.escape(autorespuesta['error'])}</div></div>
+          <form method="post" action="/panel/conversations/{telefono_url}/autoresponse">
+            <input type="hidden" name="action" value="{accion_auto}">
+            <button class="moderation-button" type="submit">{texto_auto}</button>
+          </form>
+        </div>
+        <details><summary>Contexto recuperado de atención manual</summary>
+          <p>{html.escape(autorespuesta['summary'])}</p>
+        </details>
+    """)
+
     html_parts.append("""
         <div class="messages-container" id="messagesContainer">
     """)
@@ -36124,7 +36230,7 @@ async def view_full_conversation(
         msg_date = msg.timestamp.strftime("%d/%m/%Y")
         msg_time = formatear_fecha_para_mensaje(msg.timestamp)
         msg_type = "usuario" if msg.direction == "incoming" else "bot"
-        sender = "Usuario" if msg.direction == "incoming" else "Colegio Bot"
+        sender = "Usuario" if msg.direction == "incoming" else {"ADMINISTRADOR": "Administrador", "IA": "Asistente IA", "SISTEMA": "Sistema"}.get(origenes.get(msg.id), "Colegio · autor no registrado")
         
         # Agregar separador por día
         if msg_date != current_date:
@@ -36153,7 +36259,7 @@ async def view_full_conversation(
         
         # Pre-procesar el contenido para evitar backslashes en f-string
         # CORRECCIÓN CRÍTICA: Usar replace con caracteres, no strings con backslash
-        contenido_procesado = msg.content.replace(chr(10), '<br>')
+        contenido_procesado = html.escape(msg.content).replace(chr(10), '<br>')
         
         # Mostrar mensaje
         html_parts.append(f"""
@@ -36249,11 +36355,44 @@ async def view_full_conversation(
     
     return HTMLResponse(content=''.join(html_parts))
 
+def aplicar_memoria_manual(db, contact, memoria):
+    set_note_value(contact, "MEMORIA_MANUAL_JSON", json.dumps(memoria, ensure_ascii=False))
+    marcar_inbound_procesado_hasta(contact, manual_control.cutoff(db, contact.id))
+    resumen = str(memoria.get("resumen_relacion", "")).replace("\n", " ")
+    if resumen:
+        set_note_value(contact, "RESUMEN_RELACION", resumen)
+    # Suggested stages remain evidence; they cannot confirm visits, prices or appointments.
+
+
+@app.post("/panel/conversations/{phone_number}/autoresponse")
+def update_autoresponse_from_panel(phone_number: str, request: Request,
+                                   action: str = Form(...), db: Session = Depends(get_db)):
+    number = phone_number.replace("whatsapp:", "")
+    contact = db.query(Contact).filter_by(phone_number=number).first()
+    if contact is None:
+        raise HTTPException(404, "Contacto no encontrado")
+    actor = request.state.admin_actor
+    if action == "pause":
+        manual_control.pause(contact.id, actor)
+    elif action == "resume":
+        if contacto_esta_bloqueado(db, contact.id):
+            raise HTTPException(409, "El contacto está bloqueado. Desbloquearlo es una acción independiente.")
+        try:
+            manual_control.resume(contact.id, actor, extraer_memoria_historica_con_ia, aplicar_memoria_manual)
+        except Exception:
+            pass  # Persisted error is shown in the conversation; keep pause on failure.
+    else:
+        raise HTTPException(400, "Acción no válida")
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse('/panel/conversations/' + number.replace('+', '%2B'), status_code=303)
+
+
 @app.post(
     "/panel/conversations/{phone_number}/moderation"
 )
 async def update_contact_moderation_from_panel(
     phone_number: str,
+    request: Request,
     action: str = Form(...),
     db: Session = Depends(get_db),
 ):
@@ -36311,6 +36450,9 @@ async def update_contact_moderation_from_panel(
             detail="Acción de moderación no válida.",
         )
 
+    panel_security.audit(db, request.state.admin_actor, "MODERATION_" + accion.upper(), contact.id)
+    db.commit()
+
     telefono_url = clean_number.replace(
         "+",
         "%2B",
@@ -36335,6 +36477,7 @@ async def update_contact_moderation_from_panel(
 @app.post("/panel/conversations/{phone_number}/send")
 async def send_manual_message_from_panel(
     phone_number: str,
+    request: Request,
     message: str = Form(...),
     db: Session = Depends(get_db)
 ):
@@ -36392,7 +36535,8 @@ async def send_manual_message_from_panel(
     # Enviar utilizando la función Twilio existente
     resultado_envio = enviar_respuesta_twilio(
         prospecto_to,
-        mensaje_limpio
+        mensaje_limpio,
+        manual=True,
     )
 
     # Validar resultado de Twilio
@@ -36417,65 +36561,12 @@ async def send_manual_message_from_panel(
         contact.id,
         "outgoing",
         mensaje_limpio,
-        twilio_sid
+        twilio_sid,
+        origin="ADMINISTRADOR",
+        actor=request.state.admin_actor,
     )
 
-    # ============================================================
-    # CERRAR TAREAS ADMIN PENDIENTES ATENDIDAS DESDE EL PANEL
-    # ============================================================
-    #
-    # Si el administrador respondió manualmente desde el CRM,
-    # cualquier tarea pendiente de ese contacto relacionada con
-    # confirmación/atención humana deja de estar pendiente.
-    #
-    # Esto evita que conversaciones ya atendidas vuelvan a aparecer
-    # posteriormente en el menú del WhatsApp maestro.
-    #
-
-    tareas_pendientes_contacto = (
-        db.query(AdminPendingTask)
-        .filter(
-            AdminPendingTask.contact_id == contact.id,
-            AdminPendingTask.status == "PENDIENTE",
-        )
-        .all()
-    )
-
-    if tareas_pendientes_contacto:
-        ahora_utc = datetime.now(timezone.utc)
-
-        for tarea_pendiente in tareas_pendientes_contacto:
-            tarea_pendiente.status = "RESUELTA"
-            tarea_pendiente.admin_response = (
-                "RESPUESTA_MANUAL_DESDE_PANEL"
-            )
-            tarea_pendiente.final_response = mensaje_limpio
-            tarea_pendiente.resolved_at = ahora_utc
-
-        db.commit()
-
-        ids_tareas_resueltas = [
-            tarea.id
-            for tarea in tareas_pendientes_contacto
-        ]
-
-        print(
-            "✅ Tareas admin cerradas desde panel: "
-            f"contact_id={contact.id}, "
-            f"tareas={ids_tareas_resueltas}"
-        )
-
-        # Una selección temporal del administrador podría apuntar
-        # a alguna de estas tareas. Se elimina para evitar referencias
-        # obsoletas.
-        for admin_key_guardado, tarea_id_guardada in list(
-            ADMIN_SELECTED_TASKS.items()
-        ):
-            if tarea_id_guardada in ids_tareas_resueltas:
-                ADMIN_SELECTED_TASKS.pop(
-                    admin_key_guardado,
-                    None,
-                )
+    # Una respuesta manual no demuestra que todas las tareas se resolvieron.
 
     # Regresar automáticamente a la conversación
 
