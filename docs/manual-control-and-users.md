@@ -16,8 +16,7 @@ restablecer contraseñas. Los cambios de permisos revocan las sesiones de la cue
 Cada usuario puede cambiar su contraseña; esto cierra todas sus sesiones.
 
 Permisos operativos: consulta, respuesta manual, autorespuesta y moderación.
-El permiso CRM está reservado: todavía no hay endpoint de modificación de estados.
-No confundir este candidato con la implementación del paquete de estados CRM.
+El permiso CRM permite correcciones manuales auditadas. No cambia por sí solo la clasificación automática ni confirma citas.
 
 Contraseñas con sal individual y PBKDF2-SHA256. Sesiones opacas revocables, con
 caducidad de ocho horas y cookie Secure/HttpOnly/SameSite. Los formularios requieren
@@ -70,3 +69,25 @@ externo se sustituyen por dobles durante las pruebas.
 Antes de liberar: prueba de reconciliación con el modelo real en aislamiento,
 verificación del acceso maestro y respaldo actualizado. Confirmar separadamente
 las transiciones CRM y su interfaz antes de activar ese permiso.
+
+## Corrección manual del estado CRM
+
+El detalle permite corregir calificación, información básica entregada, precio
+informado sin respuesta, agenda pendiente, inasistencia, visita realizada y cierre.
+Requiere permiso CRM, motivo, autorespuesta apagada y ausencia de tareas
+administrativas pendientes. El estado de precio requiere el hito de costos y un
+último mensaje saliente. No se deduce asistencia del calendario.
+
+Una tabla aditiva contact_crm_events conserva actor, fecha, motivo y las notas y
+estado anteriores/posteriores. Se retiran fechas y confirmaciones de la cita
+anterior del contexto activo; permanecen en la auditoría y los mensajes. No se
+borran los datos de la familia ni se confirma una cita nueva desde este formulario.
+Se sincroniza el seguimiento existente y se cancelan fechas de envío pendientes,
+sin inscribir contactos históricos ni cambiar el bloqueo o la pausa de la IA.
+
+El formulario rechaza información obsoleta si cambiaron el estado, las notas o los
+mensajes. La corrección espera el procesamiento anterior y aumenta la revisión
+para impedir que una reactivación concurrente aplique contexto anterior. Reactivar
+sigue siendo una acción separada. Esta entrega no reclasifica el histórico ni
+habilita nuevas campañas. La corrección manual no sustituye la siguiente revisión
+de reglas automáticas y de repeticiones.

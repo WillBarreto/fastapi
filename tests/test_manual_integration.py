@@ -85,6 +85,77 @@ class Integration(unittest.TestCase):
         self.assertIsNone(self.db.get(m.manual_control.State,self.contact.id))
         self.assertEqual(self.db.query(m.manual_control.Audit).filter_by(contact_id=self.contact.id).count(),0)
 
+    def crm_change(self, status='VISITA_NO_ASISTIO', reason='El colegio confirma que no asistió', expected=None):
+        m=self.m;self.db.refresh(self.contact)
+        expected=expected or m.crm_control.token(self.db,self.contact)
+        self.db.rollback()
+        return m.update_crm_from_panel(self.contact.phone_number,self.request,status,reason,expected,self.db)
+
+    def test_crm_no_show_removes_active_confirmation_preserves_history_and_sends_nothing(self):
+        m=self.m;self.contact.status='VISITA_CONFIRMADA'
+        for key,value in {'ETAPA_CONVERSACIONAL':'VISITA_CONFIRMADA','HITOS_COMERCIALES':'["CITA_CONFIRMADA", "RECIBIO_PRESENTACION_VALOR"]','FECHA_CITA':'2026-11-26','HORA_CITA':'13:00','NOMBRE_TUTOR':'Familia de prueba'}.items():m.set_note_value(self.contact,key,value)
+        self.db.commit();m.manual_control.pause(self.contact.id,'master')
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('send')),patch.object(m,'extraer_memoria_historica_con_ia',side_effect=AssertionError('model')):
+            self.assertEqual(self.crm_change().status_code,303)
+        self.db.refresh(self.contact);context=m.construir_contexto_comercial_desde_contacto(self.contact)
+        self.assertEqual(self.contact.status,'VISITA_NO_ASISTIO')
+        self.assertNotIn('CITA_CONFIRMADA',context['hitos_comerciales'])
+        self.assertNotEqual(m.obtener_piso_progreso_comercial(context)['piso'],'CITA_CONFIRMADA')
+        self.assertEqual(m.get_note_value(self.contact,'FECHA_CITA'),'')
+        self.assertEqual(m.get_note_value(self.contact,'NOMBRE_TUTOR'),'Familia de prueba')
+        event=self.db.query(m.crm_control.Event).filter_by(contact_id=self.contact.id).one()
+        self.assertIn('2026-11-26',event.before_json);self.assertEqual(event.actor,'helper')
+        self.assertTrue(m.manual_control.snapshot(self.contact.id)['paused'])
+
+    def test_crm_rejects_unpaused_and_stale_form_without_writing(self):
+        m=self.m
+        with self.assertRaises(m.HTTPException) as exc:self.crm_change()
+        self.assertEqual(exc.exception.status_code,409)
+        m.manual_control.pause(self.contact.id,'master')
+        token=m.crm_control.token(self.db,self.contact)
+        m.save_message(self.db,self.contact.id,'incoming','Nueva información')
+        with self.assertRaises(m.HTTPException) as exc:self.crm_change(expected=token)
+        self.assertEqual(exc.exception.status_code,409)
+        self.assertEqual(self.db.query(m.crm_control.Event).filter_by(contact_id=self.contact.id).count(),0)
+
+    def test_crm_rejects_pending_task_and_unauthorized_confirmation(self):
+        m=self.m;m.manual_control.pause(self.contact.id,'master')
+        with self.assertRaises(m.HTTPException) as exc:self.crm_change(status='VISITA_CONFIRMADA')
+        self.assertEqual(exc.exception.status_code,400)
+        m.crear_tarea_admin_pendiente(self.db,self.contact,'Solicitud','Pendiente')
+        with self.assertRaises(m.HTTPException) as exc:self.crm_change()
+        self.assertEqual(exc.exception.status_code,409)
+
+    def test_crm_preserves_no_enrollment_and_escapes_audit(self):
+        m=self.m;m.manual_control.pause(self.contact.id,'master')
+        self.crm_change(reason='<script>no ejecutar</script>')
+        self.assertEqual(self.db.query(m.ContactFollowUpState).filter_by(contact_id=self.contact.id).count(),0)
+        self.db.refresh(self.contact)
+        rendered=m.crm_control.render(self.db,self.contact,'test')
+        self.assertIn('&lt;script&gt;',rendered);self.assertNotIn('<script>',rendered)
+
+    def test_crm_price_requires_evidence_and_no_reply(self):
+        m=self.m;m.manual_control.pause(self.contact.id,'master')
+        with self.assertRaises(m.HTTPException):self.crm_change(status='COSTOS_PRESENTADOS')
+        m.agregar_hito_comercial_contacto(self.contact,'RECIBIO_COSTOS');self.db.commit()
+        m.save_message(self.db,self.contact.id,'outgoing','Referencia general de colegiatura',origin='ADMINISTRADOR',actor='master')
+        self.assertEqual(self.crm_change(status='COSTOS_PRESENTADOS').status_code,303)
+        m.save_message(self.db,self.contact.id,'incoming','Quiero visitarles')
+        with self.assertRaises(m.HTTPException) as exc:self.crm_change(status='COSTOS_PRESENTADOS')
+        self.assertEqual(exc.exception.status_code,409)
+
+    def test_crm_synchronizes_existing_followup_without_reenrolling(self):
+        from datetime import datetime, timezone
+        m=self.m;row=m.ContactFollowUpState(contact_id=self.contact.id,prospect_phone=self.contact.phone_number,automation_enabled=False,
+            next_followup_at=datetime.now(timezone.utc),next_nurturing_at=datetime.now(timezone.utc),
+            journey_status='APPOINTMENT_CONFIRMED')
+        self.db.add(row);self.db.commit();m.manual_control.pause(self.contact.id,'master')
+        self.crm_change();self.db.refresh(row)
+        self.assertEqual(row.current_commercial_status,'VISITA_NO_ASISTIO')
+        self.assertEqual(row.active_goal_status,'PAUSED')
+        self.assertIsNone(row.next_followup_at);self.assertIsNone(row.next_nurturing_at)
+        self.assertFalse(row.automation_enabled)
+
     def test_manual_pause_does_not_unblock_contact(self):
         m=self.m;m.bloquear_contacto(self.db,self.contact,'Test','SPAM','MANUAL_PANEL')
         m.manual_control.pause(self.contact.id,'master')

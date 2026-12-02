@@ -16,7 +16,7 @@ PERMISSIONS = {
     'reply': 'Responder manualmente',
     'autoresponse': 'Apagar y activar autorespuesta',
     'moderate': 'Bloquear y desbloquear contactos',
-    'crm': 'Cambiar estado CRM (reservado para la siguiente etapa)',
+    'crm': 'Corregir estado CRM',
 }
 
 

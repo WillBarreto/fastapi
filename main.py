@@ -22,6 +22,7 @@ import uuid
 import time
 import html
 from manual_control import ManualControl, AutoReplySuppressed
+from crm_control import CrmControl, CrmConflict
 from panel_security import PanelSecurity
 
 from urllib.parse import quote_plus
@@ -16759,6 +16760,16 @@ def construir_contexto_comercial_desde_contacto(
     except (ValueError, TypeError):
         pass
 
+    # A manual correction is authoritative only while its commercial state is current.
+    try:
+        correccion = json.loads(get_note_value(contact, "CRM_CORRECCION_MANUAL") or "{}")
+        if correccion.get("estado") == contexto.get("estado_comercial"):
+            contexto["resumen_relacion"] = (contexto.get("resumen_relacion", "")
+                + "\nCorrección vigente registrada por el colegio: "
+                + str(correccion.get("estado")) + ". Motivo: " + str(correccion.get("motivo", "")))
+    except (ValueError, TypeError, AttributeError):
+        pass
+
     # --------------------------------------------------------
     # VALIDACIÓN FINAL DEL CONTRATO
     # --------------------------------------------------------
@@ -20758,6 +20769,7 @@ class AdminWhatsappState(Base):
 
 manual_control = ManualControl(Base, engine, Contact, Message, ContactFollowUpState)
 panel_security = PanelSecurity(Base, engine)
+crm_control = CrmControl(Base, manual_control, AdminPendingTask)
 
 def _generation_contact(fn):
     return manual_control.wrap_generation(fn, contact_arg="contact")
@@ -36202,6 +36214,8 @@ async def view_full_conversation(
         </div>
         """)
 
+    html_parts.append(crm_control.render(db, contact, telefono_url))
+
     accion_auto = "resume" if autorespuesta["paused"] else "pause"
     texto_auto = "Activar autorespuesta" if autorespuesta["paused"] else "Apagar autorespuesta"
     estado_auto = "Apagada · atención manual" if autorespuesta["paused"] else "Activa"
@@ -36362,6 +36376,27 @@ def aplicar_memoria_manual(db, contact, memoria):
     if resumen:
         set_note_value(contact, "RESUMEN_RELACION", resumen)
     # Suggested stages remain evidence; they cannot confirm visits, prices or appointments.
+
+
+@app.post("/panel/conversations/{phone_number}/crm")
+def update_crm_from_panel(phone_number: str, request: Request,
+                          status: str = Form(...), reason: str = Form(...),
+                          expected: str = Form(...), db: Session = Depends(get_db)):
+    number = phone_number.replace("whatsapp:", "")
+    contact = db.query(Contact).filter_by(phone_number=number).first()
+    if contact is None:
+        raise HTTPException(404, "Contacto no encontrado")
+    contact_id = contact.id
+    db.rollback()  # Release the read transaction before acquiring the generation barrier.
+    try:
+        crm_control.change(contact_id, request.state.admin_actor, status, reason, expected,
+                           get_note_value, set_note_value, construir_contexto_comercial_desde_contacto)
+    except CrmConflict as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse('/panel/conversations/' + number.replace('+', '%2B'), status_code=303)
 
 
 @app.post("/panel/conversations/{phone_number}/autoresponse")
@@ -36780,6 +36815,7 @@ def reset_contact(
         db.query(manual_control.Origin).filter(manual_control.Origin.message_id.in_(
             db.query(Message.id).filter(Message.contact_id == contact_id)
         )).delete(synchronize_session=False)
+        db.query(crm_control.Event).filter_by(contact_id=contact_id).delete(synchronize_session=False)
         db.query(manual_control.Audit).filter_by(contact_id=contact_id).delete(synchronize_session=False)
         db.query(manual_control.State).filter_by(contact_id=contact_id).delete(synchronize_session=False)
         db.query(AdminAlertAttempt).filter_by(contact_id=contact_id).delete(synchronize_session=False)
