@@ -1,0 +1,72 @@
+# Atención manual y acceso individual
+
+Este candidato añade cuentas individuales al panel y una pausa persistente de
+las respuestas automáticas por contacto. Se apoya en los modelos comerciales
+existentes; no cambia tarifas, políticas de información ni confirmaciones de citas.
+
+## Acceso
+
+El administrador inicial se crea sólo si no existe ninguna cuenta, con
+`WHAPSBOT_BOOTSTRAP_ADMIN_USER` y `WHAPSBOT_BOOTSTRAP_ADMIN_PASSWORD` suministrados
+por configuración privada. No publicar credenciales en este repositorio.
+Después de comprobar el acceso, retirar las variables de inicialización.
+
+El administrador puede crear cuentas, modificar permisos, deshabilitar accesos y
+restablecer contraseñas. Los cambios de permisos revocan las sesiones de la cuenta.
+Cada usuario puede cambiar su contraseña; esto cierra todas sus sesiones.
+
+Permisos operativos: consulta, respuesta manual, autorespuesta y moderación.
+El permiso CRM está reservado: todavía no hay endpoint de modificación de estados.
+No confundir este candidato con la implementación del paquete de estados CRM.
+
+Contraseñas con sal individual y PBKDF2-SHA256. Sesiones opacas revocables, con
+caducidad de ocho horas y cookie Secure/HttpOnly/SameSite. Los formularios requieren
+un token contra solicitudes cruzadas. El servidor comprueba las facultades,
+además de ocultar formularios no autorizados. El acceso administrativo falla
+cerrado si aún no se ha configurado una cuenta. Webhook y health son independientes.
+La autenticidad del webhook de Twilio no se modifica en este paquete.
+
+## Pausa y reactivación
+
+Apagar conserva el historial entrante y permite enviar manualmente. Una revisión
+persistente invalida respuestas en preparación. El envío y la aceptación de la
+pausa se arbitran con bloqueos PostgreSQL; un mensaje ya aceptado por el proveedor
+no se puede retirar. La pausa no equivale a bloqueo ni a cierre de tareas.
+
+Activar espera a que termine el procesamiento anterior, analiza el historial con
+el extractor existente y conserva la pausa si el análisis falla o si cambia la
+conversación. La aplicación de la memoria, el corte consumido y la reactivación se
+confirman juntos. No emite respuesta ni recupera seguimientos antiguos. Los datos
+se conservan como memoria contextual y resumen; las sugerencias del modelo no
+cambian por sí solas el estado comercial ni confirman una visita. Los mensajes de
+otro número sólo pueden analizarse si fueron incorporados al historial.
+
+Se registra el origen de mensajes nuevos en una tabla asociada. Los mensajes
+anteriores conservan autor desconocido. Un mensaje manual no resuelve de forma
+indiscriminada todas las tareas del contacto.
+
+## Persistencia y validación
+
+Tablas aditivas: contact_autoreply_state, autoreply_events, message_origins,
+panel_users, panel_sessions y panel_audit_events. Crear respaldo recuperable antes
+de producción. Revertir el código no debe borrar los registros de control; volver
+al código antiguo también retiraría la protección de acceso y de autorespuesta.
+
+Pruebas locales (sin envíos reales ni datos productivos):
+
+```sh
+pip install -r requirements-test.txt
+python -m unittest discover -s tests -p 'test_p1*.py'
+python -m unittest discover -s tests -p 'test_manual_control.py'
+python -m unittest discover -s tests -p 'test_manual_integration.py'
+```
+
+Las pruebas de manual_control admiten MANUAL_TEST_DATABASE_URL sólo hacia una base
+local de prueba whaps_test_manual, en 127.0.0.1:55439. Crean esquemas aislados y los
+eliminan al concluir. Las pruebas de integración usan tablas sintéticas en esa
+misma base aislada; nunca deben apuntarse a producción. El modelo y el transporte
+externo se sustituyen por dobles durante las pruebas.
+
+Antes de liberar: prueba de reconciliación con el modelo real en aislamiento,
+verificación del acceso maestro y respaldo actualizado. Confirmar separadamente
+las transiciones CRM y su interfaz antes de activar ese permiso.
