@@ -91,3 +91,31 @@ para impedir que una reactivación concurrente aplique contexto anterior. Reacti
 sigue siendo una acción separada. Esta entrega no reclasifica el histórico ni
 habilita nuevas campañas. La corrección manual no sustituye la siguiente revisión
 de reglas automáticas y de repeticiones.
+
+
+## P2: reglas de estado y seguimientos
+
+Una invitación enviada conserva PROSPECTO_INFORMADO (o COSTOS_PRESENTADOS si ya
+se informó precio); no registra aceptación. Las consultas explícitas de visita,
+cita o recorrido no entran a la respuesta determinista de horarios escolares.
+La clasificación/redacción final de esas consultas aún depende del motor existente.
+
+Al sincronizar una transición con COSTOS_PRESENTADOS o espera explícita de
+reactivación del prospecto, no se programa follow-up ni nurturing. El ejecutor
+vuelve a comprobar el estado actual del contacto antes de generar un seguimiento,
+incluso si había una programación antigua. No se reclasifican conversaciones
+históricas ni se infiere falta de recursos por silencio. El estado de precio
+manual requiere un hito registrado y último mensaje saliente; no certifica por sí
+solo cuál fue el mensaje exacto que comunicó el precio.
+
+Validación del candidato: 56 pruebas P1 y 33 de control/integración aprobadas
+localmente. Las 33 se repitieron con PostgreSQL 17.12 desechable: 27 usan
+PostgreSQL, las 6 de acceso siguen usando SQLite. Modelo y transporte sustituidos
+por dobles; cero mensajes reales. No se ejecutó clasificación semántica con modelo
+real para estos cambios.
+
+Despliegue pendiente: revisar migración aditiva contact_crm_events, respaldo
+actualizado y aceptación del paquete. Se conserva la autorización administrativa
+de citas; la corrección manual no agenda ni confirma una cita nueva. Cancelar
+o reabrir una cita puede registrarse como agenda pendiente con motivo, retirando
+la confirmación anterior. No existe todavía agenda manual con fecha/hora en el panel.

@@ -333,6 +333,11 @@ def detectar_solicitud_horarios(
         mensaje_usuario
     )
 
+    # Visit and mixed questions need appointment/contextual handling,
+    # never the deterministic school timetable.
+    if re.search(r"\b(visitas?|citas?|recorridos?)\b", texto) or any(term in texto for term in ("conocer el colegio", "conocer las instalaciones")):
+        return False
+
     expresiones = [
         "horario",
         "horarios",
@@ -17773,18 +17778,18 @@ def calcular_transicion_comercial_post_envio(
             "RECIBIO_OPCIONES_PAGO"
         )        
     elif accion == "INVITAR_CITA":
+        # Sending an invitation is not evidence that the family accepted it.
+        invitation_status = (
+            estado_actual if "ACEPTO_VISITA" in hitos_previos
+            else "COSTOS_PRESENTADOS" if "RECIBIO_COSTOS" in hitos_previos
+            else "PROSPECTO_INFORMADO"
+        )
         transicion.update({
-            "etapa_conversacional": (
-                "INVITACION_VISITA"
-            ),
-            "estado_comercial": (
-                "PENDIENTE_DE_AGENDAR"
-            ),
+            "etapa_conversacional": "INVITACION_VISITA",
+            "estado_comercial": invitation_status,
+            "objetivo_pendiente": "OBTENER_DECISION_VISITA",
             "transicion_aplicable": True,
-            "motivo": (
-                "Se envió una invitación para visitar "
-                "el campus."
-            ),
+            "motivo": "Se envió una invitación; todavía se espera la decisión de la familia.",
         })
 
     elif accion in {
@@ -21940,6 +21945,18 @@ def procesar_followup_estado_crm(
     if estado_crm is None:
         return False
 
+    contact_policy = db.query(Contact).filter_by(id=estado_crm.contact_id).first()
+    if contact_policy and (
+        contact_policy.status in {"COSTOS_PRESENTADOS", "DESCARTADO"}
+        or get_note_value(contact_policy, "OBJETIVO_PENDIENTE") == "ESPERAR_REACTIVACION_PROSPECTO"
+        or estado_crm.current_objective == "ESPERAR_REACTIVACION_PROSPECTO"
+    ):
+        estado_crm.next_followup_at = None
+        estado_crm.next_nurturing_at = None
+        estado_crm.active_goal_status = "CLOSED" if contact_policy.status == "DESCARTADO" else "PAUSED"
+        db.commit()
+        return False
+
     manual_state = manual_control.snapshot(estado_crm.contact_id)
     if manual_state["paused"] or (manual_state["reconciled_through"] and
             manual_control.cutoff(db, estado_crm.contact_id) <= manual_state["reconciled_through"]):
@@ -23140,7 +23157,22 @@ def sincronizar_crm_desde_transicion(
     # No existe follow-up ni contacto automático futuro.
     # --------------------------------------------------------
 
-    if estado_comercial == "DESCARTADO":
+    if estado_comercial != "DESCARTADO" and (
+        estado_comercial == "COSTOS_PRESENTADOS"
+        or objetivo == "ESPERAR_REACTIVACION_PROSPECTO"
+    ):
+        # An agreed wait or a price reference never opens a reminder campaign.
+        estado.active_goal_status = "PAUSED"
+        estado.active_goal = ""
+        estado.next_followup_at = None
+        estado.next_nurturing_at = None
+        estado.journey_status = "ACTIVE_CONVERSION"
+        registrar_evento_followup_crm(
+            db=db, estado_crm=estado, event_type="FOLLOWUP_CANCELLED",
+            reason="Precio informado o espera del prospecto: sin seguimiento automático.",
+        )
+
+    elif estado_comercial == "DESCARTADO":
 
         estado.journey_status = "CLOSED"
 

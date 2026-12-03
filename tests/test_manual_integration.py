@@ -156,6 +156,56 @@ class Integration(unittest.TestCase):
         self.assertIsNone(row.next_followup_at);self.assertIsNone(row.next_nurturing_at)
         self.assertFalse(row.automation_enabled)
 
+    def test_price_and_agreed_wait_do_not_schedule_followups(self):
+        from datetime import datetime, timezone
+        m=self.m
+        row=m.ContactFollowUpState(contact_id=self.contact.id, prospect_phone=self.contact.phone_number,
+            automation_enabled=True, journey_status='ACTIVE_CONVERSION',
+            last_inbound_at=datetime.now(timezone.utc))
+        self.db.add(row);self.db.commit()
+        for status, stage, objective in [
+            ('COSTOS_PRESENTADOS','INVITACION_VISITA','OBTENER_DECISION_VISITA'),
+            ('PENDIENTE_DE_AGENDAR','NEGOCIACION_CITA','ESPERAR_REACTIVACION_PROSPECTO'),
+        ]:
+            with self.subTest(status=status):
+                row.next_followup_at=datetime.now(timezone.utc)
+                row.next_nurturing_at=datetime.now(timezone.utc);self.db.commit()
+                m.sincronizar_crm_desde_transicion(self.db,self.contact,dict(
+                    transicion_aplicada=True, estado_comercial=status,
+                    etapa_conversacional=stage, objetivo_pendiente=objective))
+                self.db.refresh(row)
+                self.assertIsNone(row.next_followup_at)
+                self.assertIsNone(row.next_nurturing_at)
+                self.assertEqual(row.active_goal_status,'PAUSED')
+
+    def test_obsolete_followup_cannot_send_after_price_or_wait(self):
+        from datetime import datetime, timezone
+        m=self.m
+        row=m.ContactFollowUpState(contact_id=self.contact.id, prospect_phone=self.contact.phone_number,
+            automation_enabled=True, journey_status='ACTIVE_CONVERSION', active_goal_status='ACTIVE',
+            current_objective='OBTENER_DECISION_VISITA', last_inbound_at=datetime.now(timezone.utc))
+        self.db.add(row);self.db.commit()
+        for status, objective in [('COSTOS_PRESENTADOS','OBTENER_DECISION_VISITA'),
+                                  ('PENDIENTE_DE_AGENDAR','ESPERAR_REACTIVACION_PROSPECTO'),
+                                  ('DESCARTADO','')]:
+            with self.subTest(status=status):
+                self.contact.status=status
+                m.set_note_value(self.contact,'OBJETIVO_PENDIENTE',objective)
+                row.next_followup_at=datetime.now(timezone.utc)
+                row.next_nurturing_at=datetime.now(timezone.utc);self.db.commit()
+                with patch.object(m,'generar_followup_contextual_crm',side_effect=AssertionError('model')),patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('send')):
+                    self.assertFalse(m.procesar_followup_estado_crm(self.db,row))
+                self.assertIsNone(row.next_followup_at)
+                self.assertIsNone(row.next_nurturing_at)
+
+    def test_visit_timetable_is_not_school_timetable(self):
+        m=self.m
+        for question in ['¿En qué horario se puede realizar la visita?', 'Horarios para una cita', '¿Qué horarios tienen para el recorrido?']:
+            with self.subTest(question=question):
+                self.assertFalse(m.detectar_solicitud_horarios(question))
+        for question in ['¿Cuál es el horario escolar?', '¿A qué hora salen?', 'Horarios de primaria']:
+            self.assertTrue(m.detectar_solicitud_horarios(question))
+
     def test_manual_pause_does_not_unblock_contact(self):
         m=self.m;m.bloquear_contacto(self.db,self.contact,'Test','SPAM','MANUAL_PANEL')
         m.manual_control.pause(self.contact.id,'master')
