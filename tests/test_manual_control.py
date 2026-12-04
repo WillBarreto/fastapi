@@ -76,6 +76,22 @@ class Manual(unittest.TestCase):
         with self.assertRaises(AutoReplySuppressed): self.control.guard_send(1, sender)
         sender.assert_not_called()
         self.assertEqual(self.control.guard_send(1, sender, manual=True), 'sent')
+
+    def test_generations_for_same_contact_are_serialized_and_nested_calls_are_safe(self):
+        from concurrent.futures import ThreadPoolExecutor
+        waiting, entered = threading.Event(), threading.Event()
+        def next_turn():
+            waiting.set()
+            with self.control.generation(1):
+                entered.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.control.generation(1):
+                with self.control.generation(1):
+                    future = pool.submit(next_turn)
+                    self.assertTrue(waiting.wait(2))
+                    self.assertFalse(entered.wait(.1))
+            future.result(timeout=5)
+        self.assertTrue(entered.is_set())
     def test_resume_extracts_without_sending_and_does_not_replay_old_message(self):
         self.control.pause(1, 'admin')
         self.assertFalse(self.resume()['paused'])
