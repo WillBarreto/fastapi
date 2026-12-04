@@ -113,3 +113,68 @@ class CrmControl:
             '<select name="status" required><option value="">Selecciona el estado</option>'+options+'</select>'
             '<label>Motivo / evidencia <input name="reason" required minlength="5" maxlength="1000"></label>'
             '<button type="submit">Guardar estado CRM</button></form><ul>'+history+'</ul></details>')
+
+    def apply_inbound(self, db, contact, kind, message, message_id, set_note, context):
+        """Persist the prospect's explicit decision independently of reply delivery.
+
+        Caller holds the per-contact generation barrier and has checked pause and
+        moderation. Uses the caller's transaction for state, task and audit changes.
+        """
+        if kind not in {'CANCEL', 'CLOSE'}:
+            return None
+        ctx = context(contact)
+        pending_appointment = (contact.status == 'CITA_PENDIENTE_CONFIRMACION'
+                               or ctx.get('etapa_conversacional') == 'ESPERANDO_CONFIRMACION_ADMIN')
+        if kind == 'CANCEL' and not (pending_appointment or contact.status == 'VISITA_CONFIRMADA'):
+            return None  # Do not turn attendance or an unrelated request into a cancellation.
+        before = dict(status=contact.status, notes=contact.notes)
+        status = 'DESCARTADO' if kind == 'CLOSE' else 'PENDIENTE_DE_AGENDAR'
+        _, stage, objective = CHOICES[status]
+        milestones = [h for h in ctx.get('hitos_comerciales', []) if h not in APPOINTMENT_MILESTONES]
+        contact.status = status
+        for key in APPOINTMENT_KEYS:
+            set_note(contact, key, '')
+        for key, value in {
+            'ETAPA_CONVERSACIONAL': stage, 'OBJETIVO_PENDIENTE': objective,
+            'FLOW_STATE': 'SEGUIMIENTO_ACORDADO',
+            'ETAPA_ANTES_SEGUIMIENTO': stage, 'ESTADO_ANTES_SEGUIMIENTO': status,
+            'OBJETIVO_ANTES_SEGUIMIENTO': objective,
+            'HITOS_COMERCIALES': json.dumps(milestones, ensure_ascii=False),
+            'ULTIMO_INBOUND_PROCESADO_ID': str(message_id),
+            'CRM_CAMBIO_PROSPECTO': json.dumps({'tipo': kind, 'message_id': message_id,
+                                              'motivo': message}, ensure_ascii=False),
+        }.items():
+            set_note(contact, key, value)
+        cancelled = []
+        # Tasks have no appointment/version identity yet. Any instruction prepared
+        # against this contact's old context needs a new review, never silent reuse.
+        for task in db.query(self.PendingTask).filter_by(contact_id=contact.id, status='PENDIENTE').all():
+            task.status = 'CANCELADA'
+            task.resolved_at = datetime.now(timezone.utc)
+            cancelled.append(task.id)
+        follow = db.query(self.manual.FollowUp).filter_by(contact_id=contact.id).first()
+        if follow:
+            follow.current_commercial_status = status
+            follow.current_stage = stage
+            follow.current_objective = objective
+            follow.journey_status = 'CLOSED' if kind == 'CLOSE' else 'ACTIVE_CONVERSION'
+            follow.active_goal_status = 'CLOSED' if kind == 'CLOSE' else 'PAUSED'
+            follow.active_goal = ''
+            follow.next_followup_at = None
+            follow.next_nurturing_at = None
+        # Pending buffers through this inbound may not recreate the old appointment.
+        state = db.get(self.manual.State, contact.id)
+        if state is None:
+            state = self.manual.State(contact_id=contact.id, paused=False, revision=0,
+                reconciled_through=0, paused_after=0, changed_by='PROSPECTO',
+                changed_at=datetime.now(timezone.utc), summary='', memory_json='{}', error='')
+            db.add(state)
+        state.reconciled_through = max(state.reconciled_through, message_id)
+        db.add(self.Event(contact_id=contact.id, actor='PROSPECTO', reason=message,
+            before_json=json.dumps(before, ensure_ascii=False),
+            after_json=json.dumps(dict(status=status, notes=contact.notes,
+                source_message_id=message_id, cancelled_task_ids=cancelled), ensure_ascii=False),
+            created_at=datetime.now(timezone.utc)))
+        db.commit()
+        return {'status': 'crm_lifecycle_updated', 'kind': kind, 'contact_id': contact.id,
+                'cancelled_task_ids': cancelled, 'message_id': message_id}

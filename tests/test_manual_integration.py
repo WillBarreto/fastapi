@@ -212,4 +212,105 @@ class Integration(unittest.TestCase):
         with self.assertRaises(m.HTTPException):m.update_autoresponse_from_panel(self.contact.phone_number,self.request,'resume',self.db)
         self.assertTrue(m.contacto_esta_bloqueado(self.db,self.contact.id))
 
+    def appointment(self, pending=False):
+        m=self.m
+        self.contact.status='CITA_PENDIENTE_CONFIRMACION' if pending else 'VISITA_CONFIRMADA'
+        for key,value in {'ETAPA_CONVERSACIONAL':'ESPERANDO_CONFIRMACION_ADMIN' if pending else 'VISITA_CONFIRMADA',
+                          'OBJETIVO_PENDIENTE':'ESPERAR_CONFIRMACION_ADMIN' if pending else 'OBTENER_DATOS_CITA',
+                          'FLOW_STATE':'ESPERANDO_CONFIRMACION_ADMIN' if pending else 'ESPERANDO_DATOS_CITA',
+                          'HITOS_COMERCIALES':'["CITA_CONFIRMADA", "RECIBIO_COSTOS"]',
+                          'FECHA_CITA':'2026-12-10','HORA_CITA':'13:00',
+                          'NOMBRE_TUTOR':'Familia de prueba'}.items():m.set_note_value(self.contact,key,value)
+        self.db.commit()
+
+    def test_explicit_cancel_preempts_registration_and_preserves_audit(self):
+        import json
+        m=self.m;self.appointment()
+        task=m.crear_tarea_admin_pendiente(self.db,self.contact,'Solicitud anterior','Pendiente')
+        with patch.object(m,'procesar_datos_registro_cita',side_effect=AssertionError('registration')),             patch.object(m,'agregar_mensaje_al_buffer_whatsapp',side_effect=AssertionError('buffer')),             patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ Mensaje enviado. SID: SM'+'c'*32):
+            result=self.inbound('Quiero cancelar mi cita')
+        self.assertEqual(result['status'],'crm_lifecycle_updated')
+        self.db.refresh(task);self.assertEqual(task.status,'CANCELADA')
+        self.db.refresh(self.contact)
+        self.assertEqual(self.contact.status,'PENDIENTE_DE_AGENDAR')
+        self.assertEqual(m.get_note_value(self.contact,'FECHA_CITA'),'')
+        self.assertEqual(m.get_note_value(self.contact,'NOMBRE_TUTOR'),'Familia de prueba')
+        self.assertNotIn('CITA_CONFIRMADA',m.construir_contexto_comercial_desde_contacto(self.contact)['hitos_comerciales'])
+        event=self.db.query(m.crm_control.Event).filter_by(contact_id=self.contact.id).one()
+        self.assertEqual(json.loads(event.before_json)['status'],'VISITA_CONFIRMADA')
+        self.assertIn('2026-12-10',json.loads(event.before_json)['notes'])
+        self.assertEqual(event.actor,'PROSPECTO')
+        self.assertFalse(m.manual_control.automatic_allowed(self.contact.id,result['message_id']))
+        self.assertTrue(m.manual_control.automatic_allowed(self.contact.id,result['message_id']+1))
+
+    def test_closure_invalidates_pending_approval_even_when_reply_fails(self):
+        m=self.m;self.appointment(pending=True)
+        task=m.crear_tarea_admin_pendiente(self.db,self.contact,'Visita el jueves','Consultaremos')
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='❌ Fallo simulado'):
+            result=self.inbound('Ya elegimos otro colegio')
+        self.assertFalse(result['mensaje_enviado'])
+        self.db.refresh(self.contact);self.db.refresh(task)
+        self.assertEqual(self.contact.status,'DESCARTADO')
+        self.assertEqual(task.status,'CANCELADA')
+        self.assertEqual(self.db.query(m.Message).filter_by(contact_id=self.contact.id,direction='outgoing').count(),0)
+        with patch.object(m,'redactar_respuesta_admin_para_prospecto',side_effect=AssertionError('stale approval')),             patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as sender:
+            result=m.procesar_tarea_admin_seleccionada(self.db,self.contact,task,'whatsapp:+19999999999','Confirmar cita')
+        self.assertEqual(result['status'],'admin_selected_task_not_available')
+        self.assertEqual(sender.call_args.args[0],'whatsapp:+19999999999')
+        self.assertEqual(self.contact.status,'DESCARTADO')
+
+    def test_cancel_is_not_no_show_or_a_visit_without_an_appointment(self):
+        m=self.m;self.contact.status='VISITA_REALIZADA';self.db.commit()
+        with patch.object(m,'agregar_mensaje_al_buffer_whatsapp',return_value={'status':'buffered'}),             patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('send')),             patch.object(m,'USE_STRUCTURED_AI_FLOW',True):
+            self.inbound('Quiero cancelar mi cita')
+        self.db.refresh(self.contact)
+        self.assertEqual(self.contact.status,'VISITA_REALIZADA')
+        self.assertEqual(self.db.query(m.crm_control.Event).filter_by(contact_id=self.contact.id).count(),0)
+
+    def test_paused_cancellation_stays_for_manual_attention(self):
+        m=self.m;self.appointment();m.manual_control.pause(self.contact.id,'master')
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('send')):
+            result=self.inbound('Quiero cancelar mi cita')
+        self.assertEqual(result['status'],'autoresponse_paused')
+        self.db.refresh(self.contact);self.assertEqual(self.contact.status,'VISITA_CONFIRMADA')
+
+    def test_cancellation_stops_existing_followups_without_enrolling_other_contacts(self):
+        from datetime import datetime, timezone
+        m=self.m;self.appointment(pending=True)
+        task=m.crear_tarea_admin_pendiente(self.db,self.contact,'Visita el jueves','Consultaremos')
+        row=m.ContactFollowUpState(contact_id=self.contact.id, prospect_phone=self.contact.phone_number,
+            automation_enabled=True, journey_status='ACTIVE_CONVERSION', active_goal_status='ACTIVE',
+            current_objective='ESPERAR_CONFIRMACION_ADMIN', last_inbound_at=datetime.now(timezone.utc),
+            next_followup_at=datetime.now(timezone.utc), next_nurturing_at=datetime.now(timezone.utc))
+        self.db.add(row);self.db.commit()
+        other=m.Contact(phone_number='+100'+uuid.uuid4().hex[:9],status='EN_CALIFICACION',notes='',total_messages=0)
+        self.db.add(other);self.db.commit()
+        other_task=m.crear_tarea_admin_pendiente(self.db,other,'Otro asunto','Pendiente')
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='❌ Fallo simulado'):
+            result=self.inbound('No podremos asistir a la cita')
+        self.assertEqual(result['kind'],'CANCEL')
+        self.db.refresh(row);self.db.refresh(task);self.db.refresh(other_task)
+        self.assertEqual(task.status,'CANCELADA');self.assertEqual(other_task.status,'PENDIENTE')
+        self.assertIsNone(row.next_followup_at);self.assertIsNone(row.next_nurturing_at)
+        self.assertEqual(row.active_goal_status,'PAUSED')
+        self.assertEqual(self.db.query(m.ContactFollowUpState).filter_by(contact_id=other.id).count(),0)
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('followup')):
+            self.assertFalse(m.procesar_followup_estado_crm(self.db,row))
+
+    def test_admin_with_cached_task_rechecks_after_cancellation(self):
+        m=self.m;self.appointment(pending=True)
+        task=m.crear_tarea_admin_pendiente(self.db,self.contact,'Visita el jueves','Consultaremos')
+        with m.SessionLocal() as stale_db:
+            old_contact=stale_db.get(m.Contact,self.contact.id)
+            old_task=stale_db.get(m.AdminPendingTask,task.id)
+            self.assertEqual(old_task.status,'PENDIENTE')
+            with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='❌ Fallo simulado'):
+                self.inbound('Quiero cancelar mi cita')
+            self.assertEqual(old_task.status,'PENDIENTE')
+            with patch.object(m,'redactar_respuesta_admin_para_prospecto',side_effect=AssertionError('stale approval')), patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as sender:
+                result=m.procesar_tarea_admin_seleccionada(stale_db,old_contact,old_task,'whatsapp:+19999999999','Confirmar cita')
+            self.assertEqual(result['status'],'admin_selected_task_not_available')
+            self.assertEqual(old_contact.status,'PENDIENTE_DE_AGENDAR')
+            self.assertEqual(sender.call_args.args[0],'whatsapp:+19999999999')
+
 if __name__=='__main__':unittest.main()
