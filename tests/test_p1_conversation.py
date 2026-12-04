@@ -149,6 +149,16 @@ class ConversationRules(unittest.TestCase):
         self.assertFalse(result["ejecutada"])
         self.assertIsNone(result["tarea_id"])
 
+    def test_invitation_does_not_record_acceptance_or_lose_price_state(self):
+        for milestones, expected in [([], 'PROSPECTO_INFORMADO'), (['RECIBIO_COSTOS'], 'COSTOS_PRESENTADOS')]:
+            context = dict(estado_comercial='PROSPECTO_INFORMADO', etapa_conversacional='EXPLICACION_METODO',
+                objetivo_pendiente='OBTENER_CONFIRMACION_INTERES', hitos_comerciales=milestones)
+            result = self.n['calcular_transicion_comercial_post_envio'](
+                {'analisis': {}, 'decision': {'accion': 'INVITAR_CITA'}}, context)
+            self.assertEqual(result['estado_comercial'], expected)
+            self.assertNotIn('ACEPTO_VISITA', result['hitos_comerciales'])
+            self.assertEqual(result['objetivo_pendiente'], 'OBTENER_DECISION_VISITA')
+
     def test_missing_tariff_does_not_invent_an_amount(self):
         self.n["obtener_colegiatura_autorizada"] = lambda nivel: None
         d = {"accion": "RESPONDER_COSTOS", "datos_detectados": {}}

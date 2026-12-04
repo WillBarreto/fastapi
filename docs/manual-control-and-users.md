@@ -16,8 +16,7 @@ restablecer contraseñas. Los cambios de permisos revocan las sesiones de la cue
 Cada usuario puede cambiar su contraseña; esto cierra todas sus sesiones.
 
 Permisos operativos: consulta, respuesta manual, autorespuesta y moderación.
-El permiso CRM está reservado: todavía no hay endpoint de modificación de estados.
-No confundir este candidato con la implementación del paquete de estados CRM.
+El permiso CRM permite correcciones manuales auditadas. No cambia por sí solo la clasificación automática ni confirma citas.
 
 Contraseñas con sal individual y PBKDF2-SHA256. Sesiones opacas revocables, con
 caducidad de ocho horas y cookie Secure/HttpOnly/SameSite. Los formularios requieren
@@ -70,3 +69,53 @@ externo se sustituyen por dobles durante las pruebas.
 Antes de liberar: prueba de reconciliación con el modelo real en aislamiento,
 verificación del acceso maestro y respaldo actualizado. Confirmar separadamente
 las transiciones CRM y su interfaz antes de activar ese permiso.
+
+## Corrección manual del estado CRM
+
+El detalle permite corregir calificación, información básica entregada, precio
+informado sin respuesta, agenda pendiente, inasistencia, visita realizada y cierre.
+Requiere permiso CRM, motivo, autorespuesta apagada y ausencia de tareas
+administrativas pendientes. El estado de precio requiere el hito de costos y un
+último mensaje saliente. No se deduce asistencia del calendario.
+
+Una tabla aditiva contact_crm_events conserva actor, fecha, motivo y las notas y
+estado anteriores/posteriores. Se retiran fechas y confirmaciones de la cita
+anterior del contexto activo; permanecen en la auditoría y los mensajes. No se
+borran los datos de la familia ni se confirma una cita nueva desde este formulario.
+Se sincroniza el seguimiento existente y se cancelan fechas de envío pendientes,
+sin inscribir contactos históricos ni cambiar el bloqueo o la pausa de la IA.
+
+El formulario rechaza información obsoleta si cambiaron el estado, las notas o los
+mensajes. La corrección espera el procesamiento anterior y aumenta la revisión
+para impedir que una reactivación concurrente aplique contexto anterior. Reactivar
+sigue siendo una acción separada. Esta entrega no reclasifica el histórico ni
+habilita nuevas campañas. La corrección manual no sustituye la siguiente revisión
+de reglas automáticas y de repeticiones.
+
+
+## P2: reglas de estado y seguimientos
+
+Una invitación enviada conserva PROSPECTO_INFORMADO (o COSTOS_PRESENTADOS si ya
+se informó precio); no registra aceptación. Las consultas explícitas de visita,
+cita o recorrido no entran a la respuesta determinista de horarios escolares.
+La clasificación/redacción final de esas consultas aún depende del motor existente.
+
+Al sincronizar una transición con COSTOS_PRESENTADOS o espera explícita de
+reactivación del prospecto, no se programa follow-up ni nurturing. El ejecutor
+vuelve a comprobar el estado actual del contacto antes de generar un seguimiento,
+incluso si había una programación antigua. No se reclasifican conversaciones
+históricas ni se infiere falta de recursos por silencio. El estado de precio
+manual requiere un hito registrado y último mensaje saliente; no certifica por sí
+solo cuál fue el mensaje exacto que comunicó el precio.
+
+Validación del candidato: 56 pruebas P1 y 33 de control/integración aprobadas
+localmente. Las 33 se repitieron con PostgreSQL 17.12 desechable: 27 usan
+PostgreSQL, las 6 de acceso siguen usando SQLite. Modelo y transporte sustituidos
+por dobles; cero mensajes reales. No se ejecutó clasificación semántica con modelo
+real para estos cambios.
+
+Despliegue pendiente: revisar migración aditiva contact_crm_events, respaldo
+actualizado y aceptación del paquete. Se conserva la autorización administrativa
+de citas; la corrección manual no agenda ni confirma una cita nueva. Cancelar
+o reabrir una cita puede registrarse como agenda pendiente con motivo, retirando
+la confirmación anterior. No existe todavía agenda manual con fecha/hora en el panel.

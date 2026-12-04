@@ -209,6 +209,7 @@ class Security(unittest.TestCase):
             r=await c.get('/panel');self.assertEqual(r.status_code,200);self.assertNotIn('>Send<',r.text)
             self.assertEqual((await c.get('/panel/users')).status_code,403)
             self.assertEqual((await c.post('/panel/conversations/test/send',data={'message':'test','csrf_token':csrf})).status_code,403)
+            self.assertEqual((await c.post('/panel/conversations/test/crm',data={'status':'VISITA_REALIZADA','csrf_token':csrf})).status_code,403)
         self.run_async(case)
     def test_master_post_csrf_and_body_replay(self):
         async def case(c):
