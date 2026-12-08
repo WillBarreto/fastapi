@@ -1,0 +1,10 @@
+{
+  "build": {
+    "builder": "RAILPACK",
+    "buildCommand": "pip install -r requirements-test.txt"
+  },
+  "deploy": {
+    "startCommand": "env -u GOOGLE_AI_API_KEY -u GEMINI_API_KEY -u DATABASE_URL -u MANUAL_TEST_DATABASE_URL -u P1_TEST_DATABASE_URL FOLLOWUP_AUTOMATION_ENABLED=false python -u tools/run_offline_tests.py",
+    "restartPolicyType": "NEVER"
+  }
+}
