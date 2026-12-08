@@ -139,7 +139,9 @@ class ManualControl:
         if old and old[0] == contact_id:
             yield  # Nested processing must retain the original generation revision.
             return
-        with self.generation_barrier(contact_id):
+        # Serialize operations for one contact across workers. Inbound cancellation
+        # and an admin approval must not both commit against the same old state.
+        with self.generation_barrier(contact_id, exclusive=True):
             token = self.turn.set((contact_id, self.snapshot(contact_id)['revision']))
             try:
                 yield

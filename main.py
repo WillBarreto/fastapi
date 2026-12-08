@@ -23,6 +23,7 @@ import time
 import html
 from manual_control import ManualControl, AutoReplySuppressed
 from crm_control import CrmControl, CrmConflict
+from crm_lifecycle import explicit_lifecycle_intent
 from panel_security import PanelSecurity
 
 from urllib.parse import quote_plus
@@ -21945,7 +21946,10 @@ def procesar_followup_estado_crm(
     if estado_crm is None:
         return False
 
+    db.refresh(estado_crm)
     contact_policy = db.query(Contact).filter_by(id=estado_crm.contact_id).first()
+    if contact_policy:
+        db.refresh(contact_policy)
     if contact_policy and (
         contact_policy.status in {"COSTOS_PRESENTADOS", "DESCARTADO"}
         or get_note_value(contact_policy, "OBJETIVO_PENDIENTE") == "ESPERAR_REACTIVACION_PROSPECTO"
@@ -28806,7 +28810,28 @@ def whatsapp_webhook(
             }
 
         # ====================================================
-        # PRIORIDAD ABSOLUTA: COMPLETAR DATOS DE CITA CONFIRMADA
+        # An explicit cancellation takes precedence over asking for registration
+        # data. Commit the CRM correction even if its acknowledgement cannot send.
+        lifecycle = crm_control.apply_inbound(
+            db, contact, explicit_lifecycle_intent(mensaje_entrada),
+            mensaje_entrada, mensaje_guardado.id, set_note_value,
+            construir_contexto_comercial_desde_contacto,
+        )
+        if lifecycle:
+            respuesta = (
+                'Gracias por avisarnos. Hemos cerrado su proceso de admisión.'
+                if lifecycle['kind'] == 'CLOSE' else
+                'Gracias por avisarnos. Su cita quedó cancelada. '
+                'Si más adelante desea coordinar otra visita, puede escribirnos.'
+            )
+            envio = enviar_respuesta_twilio(From, respuesta)
+            lifecycle['mensaje_enviado'] = str(envio or '').strip().startswith('✅')
+            if lifecycle['mensaje_enviado']:
+                sid = str(envio).split('SID:', 1)[1].strip() if 'SID:' in str(envio) else None
+                save_message(db, contact.id, 'outgoing', respuesta, sid)
+            return lifecycle
+
+        # PRIORIDAD: COMPLETAR DATOS DE CITA CONFIRMADA
         # ====================================================
         #
         # Si administración ya confirmó la cita y estamos
@@ -33790,6 +33815,21 @@ Te muestro nuevamente el menú actualizado:
 
         print(f"⚠️ Contacto pendiente no encontrado: {resultado}")
         return {"status": "admin_contact_not_found"}
+
+    return procesar_tarea_admin_seleccionada(db, contact, tarea, from_number, mensaje_limpio)
+
+
+@_generation_contact
+def procesar_tarea_admin_seleccionada(db, contact, tarea, from_number, mensaje_limpio):
+    # A cancellation may have committed while this admin reply waited for its
+    # turn. Re-read both objects under the same barrier as the inbound webhook.
+    db.refresh(tarea)
+    db.refresh(contact)
+    if tarea.status != "PENDIENTE":
+        limpiar_seleccion_admin_persistente(db=db, from_number=from_number)
+        enviar_respuesta_twilio(from_number,
+            "La tarea seleccionada ya no está pendiente. No se envió nada al prospecto.")
+        return {"status": "admin_selected_task_not_available"}
 
     # --------------------------------------------------------
     # MODERACIÓN TAMBIÉN AUTORIZA EL OUTBOUND ADMINISTRATIVO
