@@ -24,6 +24,7 @@ import html
 from manual_control import ManualControl, AutoReplySuppressed
 from crm_control import CrmControl, CrmConflict
 from appointment_control import AppointmentControl, task_proposal
+from appointment_menu import send_menu, parse_payload
 from crm_lifecycle import explicit_lifecycle_intent
 from panel_security import PanelSecurity
 
@@ -28475,6 +28476,17 @@ def whatsapp_webhook(
                     f"text={button_text_limpio!r}"
                 )
 
+            if button_payload_limpio.startswith('APPT:'):
+                parsed = parse_payload(button_payload_limpio)
+                task = db.get(AdminPendingTask, parsed[0]) if parsed else None
+                proposal = task_proposal(task) if task else None
+                if not proposal or proposal['version'] != parsed[1]:
+                    enviar_respuesta_twilio(From, 'Este botón ya no corresponde a una propuesta vigente. Escribe pendientes para abrir el menú actual.')
+                    return {'status': 'appointment_button_stale'}
+                contact = db.get(Contact, task.contact_id)
+                command = f"{parsed[2]} {task.id} {proposal['date']} {proposal['time']}"
+                return procesar_tarea_admin_seleccionada(db, contact, task, From, command)
+
             if button_payload_limpio == "VER_MENSAJE":
                 limpiar_seleccion_admin_persistente(
                     db=db,
@@ -33713,8 +33725,11 @@ def procesar_respuesta_admin(db: Session, from_number: str, mensaje_admin: str):
 
                 proposal = task_proposal(tarea)
                 if proposal:
-                    respuesta_admin += (f"\n\nPara autorizar: AUTORIZAR {tarea.id} {proposal['date']} {proposal['time']}"
-                                        f"\nPara rechazar: RECHAZAR {tarea.id} {proposal['date']} {proposal['time']}")
+                    contact = db.get(Contact, tarea.contact_id)
+                    if enviar_menu_propuesta_cita(db, contact, tarea, from_number):
+                        return {'status': 'admin_appointment_buttons_sent', 'task_id': tarea.id}
+                    respuesta_admin = ('No pude mostrar los botones en WhatsApp. Puedes autorizar o rechazar con los botones del panel: '
+                        'https://fastapi-production-efb5.up.railway.app/panel/conversations/' + tarea.prospect_phone.replace('+', '%2B'))
 
                 resultado = enviar_respuesta_twilio(
                     from_number,
@@ -33827,6 +33842,62 @@ Te muestro nuevamente el menú actualizado:
 
 
 @_generation_contact
+def enviar_menu_propuesta_cita(db, contact, task, from_number):
+    db.refresh(contact)
+    db.refresh(task)
+    proposal = task_proposal(task)
+    if not proposal or task.status != 'PENDIENTE':
+        return False
+    return send_menu(db, contact, proposal, from_number, get_note_value, set_note_value, Client)
+
+
+@_generation_contact
+def resolver_propuesta_cita(db, contact, tarea, actor, mensaje_limpio):
+    db.refresh(contact)
+    db.refresh(tarea)
+    if tarea.status != 'PENDIENTE' or contacto_esta_bloqueado(db, contact.id):
+        return {'status': 'appointment_authorization_rejected', 'detail': 'La tarea ya no está pendiente o el contacto está bloqueado. Recarga el panel.'}
+    try:
+        resolution = appointment_control.authorize(db, contact, tarea, actor, mensaje_limpio)
+    except (CrmConflict, ValueError) as exc:
+        return {"status": "appointment_authorization_rejected", "detail": str(exc)}
+    if not resolution['authorized']:
+        return {"status": "appointment_rejected", "task_id": tarea.id, "detail": resolution["reply"]}
+    reply = resolution['reply']
+    missing = construir_solicitud_datos_cita(contact)
+    if missing:
+        reply += "\n\n" + missing
+    else:
+        set_note_value(contact, "OBJETIVO_PENDIENTE", "")
+        set_flow_state(contact, "CITA_DATOS_COMPLETOS")
+    db.commit()
+    try:
+        result = enviar_respuesta_twilio('whatsapp:' + contact.phone_number, reply, manual=True)
+    except Exception as exc:
+        result = 'Error de transporte: ' + type(exc).__name__
+    accepted = str(result or '').strip().startswith('✅')
+    sid = str(result).split('SID:', 1)[1].strip() if accepted and 'SID:' in str(result) else None
+    error_code = re.search(r'\b(63\d{3}|21\d{3}|20\d{3})\b', str(result))
+    set_note_value(contact, 'CITA_ENVIO_V1', json.dumps({
+        'task_id': tarea.id, 'accepted': accepted, 'sid': sid,
+        'error_code': error_code.group() if error_code else '',
+    }))
+    db.commit()
+    print(f"APPOINTMENT_NOTIFICATION task={tarea.id} accepted={accepted} code={error_code.group() if error_code else 'none'}")
+    if not str(result or '').strip().startswith('✅'):
+        return {"status": "admin_response_send_failed", "detail": "Cita autorizada, pero no se pudo enviar la notificación al prospecto. Revisa el panel. No necesitas activar la autorespuesta para esta acción."}
+    sid = str(result).split('SID:', 1)[1].strip() if 'SID:' in str(result) else None
+    save_message(db, contact.id, 'outgoing', reply, sid, origin='ADMINISTRADOR')
+    tarea.status = 'RESUELTA'
+    tarea.admin_response = mensaje_limpio
+    tarea.final_response = reply
+    tarea.resolved_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "appointment_authorized", "task_id": tarea.id, "detail": "Cita autorizada. Twilio aceptó la notificación al prospecto; esto todavía no confirma su entrega. La autorespuesta conserva su estado."}
+
+
+
+@_generation_contact
 def procesar_tarea_admin_seleccionada(db, contact, tarea, from_number, mensaje_limpio):
     # A cancellation may have committed while this admin reply waited for its
     # turn. Re-read both objects under the same barrier as the inbound webhook.
@@ -33872,37 +33943,12 @@ def procesar_tarea_admin_seleccionada(db, contact, tarea, from_number, mensaje_l
             "contact_id": contact.id,
         }
 
-    # Versioned panel proposals cannot use the generic semantic approval path.
     if task_proposal(tarea) is not None:
-        try:
-            resolution = appointment_control.authorize(db, contact, tarea, from_number, mensaje_limpio)
-        except (CrmConflict, ValueError) as exc:
-            enviar_respuesta_twilio(from_number, str(exc))
-            return {"status": "appointment_authorization_rejected"}
-        if not resolution['authorized']:
+        result = resolver_propuesta_cita(db, contact, tarea, from_number, mensaje_limpio)
+        enviar_respuesta_twilio(from_number, result.get('detail', result['status']))
+        if result['status'] in {'appointment_authorized', 'appointment_rejected'}:
             limpiar_seleccion_admin_persistente(db=db, from_number=from_number)
-            enviar_respuesta_twilio(from_number, resolution['reply'])
-            return {"status": "appointment_rejected", "task_id": tarea.id}
-        reply = resolution['reply']
-        missing = construir_solicitud_datos_cita(contact)
-        if missing:
-            reply += "\n\n" + missing
-        else:
-            set_note_value(contact, "OBJETIVO_PENDIENTE", "")
-            set_flow_state(contact, "CITA_DATOS_COMPLETOS")
-        db.commit()
-        result = enviar_respuesta_twilio('whatsapp:' + contact.phone_number, reply, manual=True)
-        if not str(result or '').strip().startswith('✅'):
-            return {"status": "admin_response_send_failed", "error": str(result)}
-        sid = str(result).split('SID:', 1)[1].strip() if 'SID:' in str(result) else None
-        save_message(db, contact.id, 'outgoing', reply, sid, origin='ADMINISTRADOR')
-        tarea.status = 'RESUELTA'
-        tarea.admin_response = mensaje_limpio
-        tarea.final_response = reply
-        tarea.resolved_at = datetime.now(timezone.utc)
-        db.commit()
-        limpiar_seleccion_admin_persistente(db=db, from_number=from_number)
-        return {"status": "appointment_authorized", "task_id": tarea.id}
+        return result
 
     contexto_admin_actual = (
         construir_contexto_comercial_desde_contacto(
@@ -36528,6 +36574,26 @@ def propose_appointment_from_panel(phone_number: str, request: Request,
         raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse('/panel/conversations/' + number.replace('+', '%2B'), status_code=303)
+
+
+@app.post("/panel/conversations/{phone_number}/appointment-decision")
+def decide_appointment_from_panel(phone_number: str, request: Request,
+                                  task_id: int = Form(...), version: str = Form(...),
+                                  action: str = Form(...), db: Session = Depends(get_db)):
+    number = phone_number.replace('whatsapp:', '')
+    contact = db.query(Contact).filter_by(phone_number=number).first()
+    task = db.get(AdminPendingTask, task_id)
+    proposal = task_proposal(task) if task else None
+    if not contact or not task or task.contact_id != contact.id or not proposal or proposal['version'] != version:
+        raise HTTPException(409, 'La propuesta cambió. Recarga la conversación.')
+    if action not in {'approve', 'reject'}:
+        raise HTTPException(400, 'Acción no válida')
+    command = f"{'AUTORIZAR' if action == 'approve' else 'RECHAZAR'} {task.id} {proposal['date']} {proposal['time']}"
+    result = resolver_propuesta_cita(db, contact, task, request.state.admin_actor, command)
+    if result['status'] == 'appointment_authorization_rejected':
+        raise HTTPException(409, result['detail'])
     from fastapi.responses import RedirectResponse
     return RedirectResponse('/panel/conversations/' + number.replace('+', '%2B'), status_code=303)
 

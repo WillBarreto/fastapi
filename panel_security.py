@@ -17,6 +17,7 @@ PERMISSIONS = {
     'autoresponse': 'Apagar y activar autorespuesta',
     'moderate': 'Bloquear y desbloquear contactos',
     'crm': 'Corregir estado CRM',
+    'appointments': 'Autorizar o rechazar visitas',
 }
 
 
@@ -54,6 +55,7 @@ def required_permission(path, method):
     if path.endswith('/send'): return 'reply'
     if path.endswith('/moderation'): return 'moderate'
     if path.endswith('/autoresponse'): return 'autoresponse'
+    if path.endswith('/appointment-decision'): return 'appointments'
     if path.endswith('/crm') or path.endswith('/appointment'): return 'crm'
     return 'admin'
 

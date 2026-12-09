@@ -175,11 +175,33 @@ class AppointmentControl:
             proposal = json.loads(current)
             task = db.get(self.crm.PendingTask, proposal['task_id'])
             if task and task.status == 'PENDIENTE':
-                command = f"AUTORIZAR {task.id} {proposal['date']} {proposal['time']}"
-                info = '<p>Propuesta pendiente. En la conversación administrativa de WhatsApp, selecciona la tarea y responde: <strong>' + html.escape(command) + '</strong>. Para rechazar, sustituye AUTORIZAR por RECHAZAR.</p>'
+                authorized = bool(self.get(contact, 'CITA_AUTORIZACION_V1'))
+                label = 'Reintentar notificación' if authorized else 'Autorizar y notificar'
+                info = ('<p>' + ('Cita autorizada; notificación pendiente.' if authorized else 'Propuesta pendiente de autorización.') + '</p>'
+                    '<p><strong>' + html.escape(proposal['date'] + ' · ' + proposal['time'] + ' (Ciudad de México)') + '</strong></p>'
+                    '<form method="post" action="/panel/conversations/' + phone_url + '/appointment-decision">'
+                    '<input type="hidden" name="task_id" value="' + str(task.id) + '">'
+                    '<input type="hidden" name="version" value="' + html.escape(proposal['version']) + '">'
+                    '<button name="action" value="approve" type="submit">' + label + '</button> '
+                    + ('' if authorized else '<button name="action" value="reject" type="submit">Rechazar</button>') + '</form>')
+            if task and task.status == 'RESUELTA' and self.get(contact, 'CITA_AUTORIZACION_V1'):
+                info += '<p>Cita autorizada.</p>'
+            notification = json.loads(self.get(contact, 'CITA_ENVIO_V1') or '{}')
+            if self.get(contact, 'CITA_AUTORIZACION_V1') and not notification:
+                info += '<p>La autorización está registrada. No hay detalle de entrega guardado por la versión anterior.</p>'
+            if notification.get('task_id') == proposal['task_id']:
+                if notification.get('accepted'):
+                    info += '<p>Notificación aceptada por Twilio. La entrega al destinatario aún no está confirmada.</p>'
+                else:
+                    info += '<p>No se pudo enviar la notificación. La autorización se conserva.'
+                    if notification.get('error_code'):
+                        info += ' Código del proveedor: ' + html.escape(notification['error_code']) + '.'
+                    if notification.get('error_code') == '63016':
+                        info += ' WhatsApp requiere un mensaje nuevo de la familia o una plantilla aprobada para reabrir la conversación.'
+                    info += '</p>'
         return ('<details style="padding:12px;background:#f3f7f4"><summary>Reprogramar visita</summary>'
             '<p>Apaga la autorespuesta. La cita anterior dejará de estar confirmada y se creará una tarea '
-            'para autorizar la nueva fecha y hora. Guardar no envía mensajes. Consulta la tarea en el menú administrativo de WhatsApp.</p>'
+            'para autorizar la nueva fecha y hora. Guardar no envía mensajes. Autoriza o rechaza con los botones de abajo o desde el menú administrativo de WhatsApp.</p>'
             '<form method="post" action="/panel/conversations/' + phone_url + '/appointment">'
             '<input type="hidden" name="expected" value="' + self.crm.token(db, contact) + '">'
             '<label>Nueva fecha <input type="date" name="date" required></label> '

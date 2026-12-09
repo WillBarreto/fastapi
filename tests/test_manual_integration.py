@@ -64,7 +64,7 @@ class Integration(unittest.TestCase):
         self.assertTrue(m.manual_control.snapshot(self.contact.id)['paused'])
         self.assertEqual(self.db.query(m.Message).filter_by(contact_id=self.contact.id).count(),0)
         page=asyncio.run(m.view_full_conversation(self.contact.phone_number,self.db)).body.decode()
-        self.assertIn(f'AUTORIZAR {task.id} 2090-06-12 10:30',page)
+        self.assertIn('Autorizar y notificar',page);self.assertIn('>Rechazar</button>',page)
 
     def test_reprogramming_replaces_old_task_and_rejects_its_approval(self):
         m=self.m;self.prepare_appointment();old=self.proposal();new=self.proposal(time='11:30')
@@ -119,6 +119,66 @@ class Integration(unittest.TestCase):
         self.assertEqual(m.get_note_value(self.contact,'PROPUESTA_CITA_V1'),'')
         with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado'):
             self.assertEqual(self.authorize_proposal(task)['status'],'admin_selected_task_not_available')
+
+    def test_appointment_web_buttons_check_version_contact_and_repeated_click(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        from appointment_control import task_proposal
+        p=task_proposal(task)
+        def click(version=p['version'],number=None):
+            return m.decide_appointment_from_panel(number or self.contact.phone_number,self.request,task.id,version,'approve',self.db)
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ Mensaje enviado. SID: SM'+'b'*32) as send:
+            with self.assertRaises(m.HTTPException):click(version='old')
+            with self.assertRaises(m.HTTPException):click(number='+19990000000')
+            send.assert_not_called()
+            self.assertEqual(click().status_code,303)
+            with self.assertRaises(m.HTTPException):click()
+            self.assertEqual(send.call_count,1)
+        self.assertTrue(m.manual_control.snapshot(self.contact.id)['paused'])
+        from panel_security import required_permission
+        self.assertEqual(required_permission('/panel/conversations/1/appointment-decision','POST'),'appointments')
+
+    def test_admin_button_payload_bound_to_proposal_and_inbound_admin_only(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        from appointment_control import task_proposal
+        from appointment_menu import payload
+        p=task_proposal(task)
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as send:
+            result=m.whatsapp_webhook(From='whatsapp:+19999999999',Body='Autorizar',ButtonText='Autorizar',ButtonPayload=payload(p,True),NumMedia='0',MediaUrl0='',MediaContentType0='',db=self.db)
+            self.assertEqual(result['status'],'appointment_authorized')
+            self.assertEqual(send.call_args.args[0],'whatsapp:+19999999999')
+            self.assertIn('Twilio aceptó',send.call_args.args[1])
+            send.reset_mock()
+            result=m.whatsapp_webhook(From='whatsapp:'+self.contact.phone_number,Body='Autorizar',ButtonText='Autorizar',ButtonPayload=payload(p,True),NumMedia='0',MediaUrl0='',MediaContentType0='',db=self.db)
+            self.assertEqual(result['status'],'autoresponse_paused');send.assert_not_called()
+
+    def test_admin_notified_on_provider_failure_and_error_visible_in_panel(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        def transport(number,text):
+            return '✅ enviado' if number=='whatsapp:+19999999999' else '❌ Error Twilio: 63016'
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=transport) as send:
+            self.assertEqual(self.authorize_proposal(task)['status'],'admin_response_send_failed')
+            self.assertEqual(send.call_args.args[0],'whatsapp:+19999999999')
+            self.assertIn('no se pudo enviar',send.call_args.args[1])
+        page=asyncio.run(m.view_full_conversation(self.contact.phone_number,self.db)).body.decode()
+        self.assertIn('Reintentar notificación',page);self.assertIn('63016',page)
+        self.assertEqual(self.contact.status,'VISITA_CONFIRMADA')
+
+    def test_whatsapp_menu_reuses_content_and_has_web_fallback(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        import appointment_menu
+        response=Mock();response.json.return_value={'sid':'HX'+'a'*32}
+        with patch.dict(os.environ,{'TWILIO_API_KEY':'test','TWILIO_API_SECRET':'test','TWILIO_ACCOUNT_SID':'test','TWILIO_WHATSAPP_NUMBER':'whatsapp:+10000000000'}),patch.object(appointment_menu.requests,'post',return_value=response) as create,patch.object(m,'Client') as client:
+            self.assertTrue(m.enviar_menu_propuesta_cita(self.db,self.contact,task,'whatsapp:+19999999999'))
+            self.assertTrue(m.enviar_menu_propuesta_cita(self.db,self.contact,task,'whatsapp:+19999999999'))
+            self.assertEqual(create.call_count,1)
+            self.assertEqual(client.return_value.messages.create.call_count,2)
+            buttons=create.call_args.kwargs['json']['types']['twilio/quick-reply']['actions']
+            self.assertEqual([b['title'] for b in buttons],['Autorizar','Rechazar'])
+        m.limpiar_seleccion_admin_persistente(db=self.db,from_number='whatsapp:+19999999999')
+        tasks=m.obtener_tareas_admin_pendientes(self.db);index=next(i+1 for i,t in enumerate(tasks) if t.id==task.id)
+        with patch.object(m,'enviar_menu_propuesta_cita',return_value=False),patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as send:
+            m.procesar_respuesta_admin(self.db,'whatsapp:+19999999999',str(index))
+            self.assertIn('/panel/conversations/',send.call_args.args[1])
 
     def test_reprogramming_rejects_mutated_date_and_old_command(self):
         m=self.m;self.prepare_appointment();task=self.proposal()
