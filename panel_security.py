@@ -54,7 +54,7 @@ def required_permission(path, method):
     if path.endswith('/send'): return 'reply'
     if path.endswith('/moderation'): return 'moderate'
     if path.endswith('/autoresponse'): return 'autoresponse'
-    if path.endswith('/crm'): return 'crm'
+    if path.endswith('/crm') or path.endswith('/appointment'): return 'crm'
     return 'admin'
 
 

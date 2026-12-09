@@ -31,6 +31,115 @@ class Integration(unittest.TestCase):
     def tearDown(self):self.db.close()
     def inbound(self,text):
         return self.m.whatsapp_webhook(From='whatsapp:'+self.contact.phone_number,Body=text,ButtonText='',ButtonPayload='',NumMedia='0',MediaUrl0='',MediaContentType0='',db=self.db)
+    def proposal(self, date='2090-06-12', time='10:30'):
+        m=self.m
+        self.db.refresh(self.contact)
+        token=m.crm_control.token(self.db,self.contact)
+        self.db.rollback()
+        m.propose_appointment_from_panel(self.contact.phone_number,self.request,date,time,'Familia solicita otra fecha',token,self.db)
+        self.db.expire_all()
+        return self.db.query(m.AdminPendingTask).filter_by(contact_id=self.contact.id,status='PENDIENTE').one()
+
+    def prepare_appointment(self):
+        m=self.m;self.contact.status='VISITA_CONFIRMADA'
+        for key,value in {'FECHA_CITA':'2026-11-26','HORA_CITA':'13:00','HITOS_COMERCIALES':'["CITA_CONFIRMADA"]','NOMBRE_TUTOR':'Familia de prueba'}.items():m.set_note_value(self.contact,key,value)
+        self.db.commit();m.manual_control.pause(self.contact.id,'master')
+
+    def authorize_proposal(self, task, command=None):
+        from appointment_control import task_proposal
+        p=task_proposal(task)
+        command=command or f"AUTORIZAR {task.id} {p['date']} {p['time']}"
+        return self.m.procesar_tarea_admin_seleccionada(self.db,self.contact,task,'whatsapp:+19999999999',command)
+
+    def test_reprogramming_creates_new_pending_proposal_without_sending(self):
+        m=self.m;self.prepare_appointment()
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('send')):
+            task=self.proposal()
+        self.assertEqual(self.contact.status,'CITA_PENDIENTE_CONFIRMACION')
+        self.assertNotIn('CITA_CONFIRMADA',m.construir_contexto_comercial_desde_contacto(self.contact)['hitos_comerciales'])
+        self.assertEqual(m.get_note_value(self.contact,'NOMBRE_TUTOR'),'Familia de prueba')
+        self.assertEqual(m.get_note_value(self.contact,'FECHA_CITA'),'2090-06-12')
+        events=self.db.query(m.crm_control.Event).filter_by(contact_id=self.contact.id).all()
+        self.assertIn('2026-11-26',events[0].before_json)
+        self.assertTrue(m.manual_control.snapshot(self.contact.id)['paused'])
+        self.assertEqual(self.db.query(m.Message).filter_by(contact_id=self.contact.id).count(),0)
+        page=asyncio.run(m.view_full_conversation(self.contact.phone_number,self.db)).body.decode()
+        self.assertIn(f'AUTORIZAR {task.id} 2090-06-12 10:30',page)
+
+    def test_reprogramming_replaces_old_task_and_rejects_its_approval(self):
+        m=self.m;self.prepare_appointment();old=self.proposal();new=self.proposal(time='11:30')
+        self.db.refresh(old);self.assertEqual(old.status,'CANCELADA')
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as send:
+            result=self.authorize_proposal(old)
+        self.assertEqual(result['status'],'admin_selected_task_not_available')
+        self.assertEqual(send.call_args.args[0],'whatsapp:+19999999999')
+        self.assertEqual(self.contact.status,'CITA_PENDIENTE_CONFIRMACION')
+        self.assertNotEqual(old.id,new.id)
+
+    def test_reprogramming_requires_exact_authorization_and_preserves_it_on_send_failure(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        with patch.object(m,'redactar_respuesta_admin_para_prospecto',side_effect=AssertionError('model')),patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='failed') as send:
+            self.assertEqual(self.authorize_proposal(task,'ok')['status'],'appointment_authorization_rejected')
+            self.assertEqual(send.call_args.args[0],'whatsapp:+19999999999')
+            self.assertEqual(self.contact.status,'CITA_PENDIENTE_CONFIRMACION')
+            self.assertEqual(self.authorize_proposal(task)['status'],'admin_response_send_failed')
+        self.db.refresh(self.contact);self.db.refresh(task)
+        self.assertEqual(self.contact.status,'VISITA_CONFIRMADA')
+        self.assertEqual(task.status,'PENDIENTE')
+        self.assertTrue(m.get_note_value(self.contact,'CITA_AUTORIZACION_V1'))
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado'):
+            self.assertEqual(self.authorize_proposal(task)['status'],'appointment_authorized')
+        self.db.refresh(task);self.assertEqual(task.status,'RESUELTA')
+        self.assertEqual(self.db.query(m.crm_control.Event).filter_by(contact_id=self.contact.id).count(),2)
+
+    def test_reprogramming_can_be_rejected_without_sending_to_prospect(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as send:
+            result=self.authorize_proposal(task,f'RECHAZAR {task.id} 2090-06-12 10:30')
+        self.assertEqual(result['status'],'appointment_rejected')
+        self.assertEqual(send.call_args.args[0],'whatsapp:+19999999999')
+        self.db.refresh(self.contact);self.db.refresh(task)
+        self.assertEqual(self.contact.status,'PENDIENTE_DE_AGENDAR')
+        self.assertEqual(task.status,'RESUELTA')
+        self.assertEqual(m.get_note_value(self.contact,'FECHA_CITA'),'')
+        self.assertEqual(m.get_note_value(self.contact,'CITA_AUTORIZACION_V1'),'')
+
+    def test_reprogramming_rejects_stale_form_and_cancellation_invalidates_proposal(self):
+        m=self.m;self.prepare_appointment()
+        token=m.crm_control.token(self.db,self.contact)
+        task=self.proposal()
+        with self.assertRaises(m.HTTPException) as exc:
+            m.propose_appointment_from_panel(self.contact.phone_number,self.request,'2090-06-12','12:00','Otra propuesta',token,self.db)
+        self.assertEqual(exc.exception.status_code,409)
+        self.db.refresh(self.contact)
+        inbound=m.save_message(self.db,self.contact.id,'incoming','Quiero cancelar mi cita')
+        m.crm_control.apply_inbound(self.db,self.contact,'CANCEL','Quiero cancelar mi cita',inbound.id,m.set_note_value,m.construir_contexto_comercial_desde_contacto)
+        self.db.refresh(task)
+        self.assertEqual(task.status,'CANCELADA')
+        self.assertEqual(m.get_note_value(self.contact,'PROPUESTA_CITA_V1'),'')
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado'):
+            self.assertEqual(self.authorize_proposal(task)['status'],'admin_selected_task_not_available')
+
+    def test_reprogramming_rejects_mutated_date_and_old_command(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        m.set_note_value(self.contact,'FECHA_CITA','2090-06-13');self.db.commit()
+        with patch.object(m,'_enviar_respuesta_twilio_transporte',return_value='✅ enviado') as send:
+            self.assertEqual(self.authorize_proposal(task)['status'],'appointment_authorization_rejected')
+        self.assertEqual(send.call_args.args[0],'whatsapp:+19999999999')
+        self.assertEqual(self.contact.status,'CITA_PENDIENTE_CONFIRMACION')
+
+    def test_reprogramming_rejects_unpaused_stale_invalid_and_unrelated_pending_task(self):
+        m=self.m;self.contact.status='VISITA_CONFIRMADA';self.db.commit()
+        with self.assertRaises(m.HTTPException):self.proposal()
+        m.manual_control.pause(self.contact.id,'master')
+        for date,time in [('2020-01-01','10:00'),('2090-02-30','10:00'),('2090-01-01','25:00')]:
+            with self.assertRaises(m.HTTPException):self.proposal(date,time)
+        m.crear_tarea_admin_pendiente(self.db,self.contact,'Otra consulta','Pendiente')
+        with self.assertRaises(m.HTTPException):self.proposal()
+        self.db.expire_all();self.assertEqual(self.contact.status,'VISITA_CONFIRMADA')
+        from panel_security import required_permission
+        self.assertEqual(required_permission('/panel/conversations/1/appointment','POST'),'crm')
+
     def test_paused_webhook_keeps_inbound_and_does_not_call_model_or_provider(self):
         m=self.m;m.manual_control.pause(self.contact.id,'master')
         with patch.object(m,'analizar_mensaje_prospecto_con_ia',side_effect=AssertionError('model')),patch.object(m,'_enviar_respuesta_twilio_transporte',side_effect=AssertionError('send')):

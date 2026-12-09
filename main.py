@@ -23,6 +23,7 @@ import time
 import html
 from manual_control import ManualControl, AutoReplySuppressed
 from crm_control import CrmControl, CrmConflict
+from appointment_control import AppointmentControl, task_proposal
 from crm_lifecycle import explicit_lifecycle_intent
 from panel_security import PanelSecurity
 
@@ -20776,6 +20777,7 @@ class AdminWhatsappState(Base):
 manual_control = ManualControl(Base, engine, Contact, Message, ContactFollowUpState)
 panel_security = PanelSecurity(Base, engine)
 crm_control = CrmControl(Base, manual_control, AdminPendingTask)
+appointment_control = AppointmentControl(crm_control, get_note_value, set_note_value, construir_contexto_comercial_desde_contacto)
 
 def _generation_contact(fn):
     return manual_control.wrap_generation(fn, contact_arg="contact")
@@ -33709,6 +33711,11 @@ def procesar_respuesta_admin(db: Session, from_number: str, mensaje_admin: str):
                     "cancelar"
                 )
 
+                proposal = task_proposal(tarea)
+                if proposal:
+                    respuesta_admin += (f"\n\nPara autorizar: AUTORIZAR {tarea.id} {proposal['date']} {proposal['time']}"
+                                        f"\nPara rechazar: RECHAZAR {tarea.id} {proposal['date']} {proposal['time']}")
+
                 resultado = enviar_respuesta_twilio(
                     from_number,
                     respuesta_admin,
@@ -33864,6 +33871,38 @@ def procesar_tarea_admin_seleccionada(db, contact, tarea, from_number, mensaje_l
             "status": "admin_response_blocked_by_moderation",
             "contact_id": contact.id,
         }
+
+    # Versioned panel proposals cannot use the generic semantic approval path.
+    if task_proposal(tarea) is not None:
+        try:
+            resolution = appointment_control.authorize(db, contact, tarea, from_number, mensaje_limpio)
+        except (CrmConflict, ValueError) as exc:
+            enviar_respuesta_twilio(from_number, str(exc))
+            return {"status": "appointment_authorization_rejected"}
+        if not resolution['authorized']:
+            limpiar_seleccion_admin_persistente(db=db, from_number=from_number)
+            enviar_respuesta_twilio(from_number, resolution['reply'])
+            return {"status": "appointment_rejected", "task_id": tarea.id}
+        reply = resolution['reply']
+        missing = construir_solicitud_datos_cita(contact)
+        if missing:
+            reply += "\n\n" + missing
+        else:
+            set_note_value(contact, "OBJETIVO_PENDIENTE", "")
+            set_flow_state(contact, "CITA_DATOS_COMPLETOS")
+        db.commit()
+        result = enviar_respuesta_twilio('whatsapp:' + contact.phone_number, reply, manual=True)
+        if not str(result or '').strip().startswith('✅'):
+            return {"status": "admin_response_send_failed", "error": str(result)}
+        sid = str(result).split('SID:', 1)[1].strip() if 'SID:' in str(result) else None
+        save_message(db, contact.id, 'outgoing', reply, sid, origin='ADMINISTRADOR')
+        tarea.status = 'RESUELTA'
+        tarea.admin_response = mensaje_limpio
+        tarea.final_response = reply
+        tarea.resolved_at = datetime.now(timezone.utc)
+        db.commit()
+        limpiar_seleccion_admin_persistente(db=db, from_number=from_number)
+        return {"status": "appointment_authorized", "task_id": tarea.id}
 
     contexto_admin_actual = (
         construir_contexto_comercial_desde_contacto(
@@ -36287,6 +36326,7 @@ async def view_full_conversation(
         """)
 
     html_parts.append(crm_control.render(db, contact, telefono_url))
+    html_parts.append(appointment_control.render(db, contact, telefono_url))
 
     accion_auto = "resume" if autorespuesta["paused"] else "pause"
     texto_auto = "Activar autorespuesta" if autorespuesta["paused"] else "Apagar autorespuesta"
@@ -36463,6 +36503,27 @@ def update_crm_from_panel(phone_number: str, request: Request,
     try:
         crm_control.change(contact_id, request.state.admin_actor, status, reason, expected,
                            get_note_value, set_note_value, construir_contexto_comercial_desde_contacto)
+    except CrmConflict as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse('/panel/conversations/' + number.replace('+', '%2B'), status_code=303)
+
+
+@app.post("/panel/conversations/{phone_number}/appointment")
+def propose_appointment_from_panel(phone_number: str, request: Request,
+                                   date: str = Form(...), time: str = Form(...),
+                                   reason: str = Form(...), expected: str = Form(...),
+                                   db: Session = Depends(get_db)):
+    number = phone_number.replace("whatsapp:", "")
+    contact = db.query(Contact).filter_by(phone_number=number).first()
+    if contact is None:
+        raise HTTPException(404, "Contacto no encontrado")
+    contact_id = contact.id
+    db.rollback()
+    try:
+        appointment_control.propose(contact_id, request.state.admin_actor, date, time, reason, expected)
     except CrmConflict as exc:
         raise HTTPException(409, str(exc))
     except ValueError as exc:
