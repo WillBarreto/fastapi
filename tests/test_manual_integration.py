@@ -40,6 +40,69 @@ class Integration(unittest.TestCase):
         self.db.expire_all()
         return self.db.query(m.AdminPendingTask).filter_by(contact_id=self.contact.id,status='PENDIENTE').one()
 
+    def generic_task(self):
+        task=self.m.AdminPendingTask(contact_id=self.contact.id,prospect_phone=self.contact.phone_number,
+            status='PENDIENTE',trigger_message='Solicitud administrativa',bot_response='Revisión humana')
+        self.db.add(task);self.db.commit();return task
+
+    def test_category_independent_of_appointment_and_manual_precedence(self):
+        m=self.m;self.prepare_appointment();task=self.proposal()
+        before_status=self.contact.status;before_date=m.get_note_value(self.contact,'FECHA_CITA')
+        token=m.crm_control.token(self.db,self.contact)
+        with patch.object(m,'enviar_respuesta_twilio',side_effect=AssertionError('No send')):
+            r=m.classify_contact_from_panel(self.contact.phone_number,self.request,'OTROS','Referencias laborales',token,self.db)
+        self.db.refresh(self.contact);self.db.refresh(task)
+        self.assertEqual(r.status_code,303);self.assertEqual(task.status,'PENDIENTE')
+        self.assertEqual(self.contact.status,before_status);self.assertEqual(m.get_note_value(self.contact,'FECHA_CITA'),before_date)
+        m.contact_operations.observe(self.contact,'EMPLEO')
+        self.assertEqual(m.contact_operations.category(self.contact),'Otros')
+        self.assertTrue(m.manual_control.snapshot(self.contact.id)['paused'])
+        from panel_security import required_permission
+        self.assertEqual(required_permission('/panel/conversations/x/task-close','POST'),'tasks')
+        self.assertEqual(required_permission('/panel/conversations/x/category','POST'),'crm')
+
+    def test_close_single_task_without_send_and_stale_rejection(self):
+        m=self.m;task=self.generic_task();other=self.generic_task()
+        token=m.contact_operations.task_token(self.db,self.contact,task)
+        with patch.object(m,'enviar_respuesta_twilio',side_effect=AssertionError('No send')):
+            r=m.close_task_from_panel(self.contact.phone_number,self.request,task.id,'Derivado a otro canal',token,self.db)
+        self.db.refresh(task);self.db.refresh(other);self.db.refresh(self.contact)
+        self.assertEqual(r.status_code,303);self.assertEqual(task.status,'CERRADA_SIN_RESPUESTA')
+        self.assertEqual(other.status,'PENDIENTE');self.assertIsNone(task.final_response)
+        self.assertEqual(self.contact.status,'EN_CALIFICACION')
+        self.assertEqual(self.db.query(m.Message).filter_by(contact_id=self.contact.id).count(),0)
+        self.assertIn('helper',task.admin_response)
+        with self.assertRaises(m.HTTPException) as exc:
+            m.close_task_from_panel(self.contact.phone_number,self.request,task.id,'Intento repetido',token,self.db)
+        self.assertEqual(exc.exception.status_code,409)
+
+    def test_close_rejects_changed_history_other_contact_and_appointment(self):
+        m=self.m;task=self.generic_task();token=m.contact_operations.task_token(self.db,self.contact,task)
+        self.db.add(m.Message(contact_id=self.contact.id,direction='incoming',content='Seguimiento nuevo'));self.db.commit()
+        with self.assertRaises(m.HTTPException) as exc:
+            m.close_task_from_panel(self.contact.phone_number,self.request,task.id,'Revisado antes',token,self.db)
+        self.assertEqual(exc.exception.status_code,409)
+        other=m.Contact(phone_number='+100'+uuid.uuid4().hex[:9],status='PROSPECTO_NUEVO',notes='')
+        self.db.add(other);self.db.commit();task.contact_id=other.id;self.db.commit()
+        with self.assertRaises(m.HTTPException):
+            m.close_task_from_panel(self.contact.phone_number,self.request,task.id,'Otro contacto',token,self.db)
+        task.contact_id=self.contact.id;task.status='RESUELTA';self.db.commit()
+        self.prepare_appointment();proposal=self.proposal()
+        token=m.contact_operations.task_token(self.db,self.contact,proposal)
+        with self.assertRaises(m.HTTPException) as exc:
+            m.close_task_from_panel(self.contact.phone_number,self.request,proposal.id,'No resolver cita',token,self.db)
+        self.assertEqual(exc.exception.status_code,409)
+
+    def test_admin_leave_pending_exits_without_repeating_menu(self):
+        m=self.m;task=self.generic_task()
+        m.seleccionar_tarea_admin_persistente(self.db,'whatsapp:+19999999999',task.id)
+        with patch.object(m,'enviar_respuesta_twilio',return_value='ok') as send:
+            result=m.procesar_respuesta_admin(self.db,'whatsapp:+19999999999','dejar pendiente')
+        self.db.refresh(task);self.assertEqual(task.status,'PENDIENTE')
+        self.assertEqual(result['status'],'admin_selection_cancelled')
+        self.assertNotIn('Solicitud administrativa',send.call_args.args[1])
+        self.assertIsNone(m.obtener_tarea_admin_seleccionada_persistente(self.db,'whatsapp:+19999999999'))
+
     def prepare_appointment(self):
         m=self.m;self.contact.status='VISITA_CONFIRMADA'
         for key,value in {'FECHA_CITA':'2026-11-26','HORA_CITA':'13:00','HITOS_COMERCIALES':'["CITA_CONFIRMADA"]','NOMBRE_TUTOR':'Familia de prueba'}.items():m.set_note_value(self.contact,key,value)
