@@ -4,7 +4,7 @@
     "dockerfilePath": "Dockerfile"
   },
   "deploy": {
-    "startCommand": "sh -c 'uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}'",
-    "restartPolicyType": "ON_FAILURE"
+    "startCommand": "sh -c 'unset GOOGLE_AI_API_KEY GEMINI_API_KEY DATABASE_URL MANUAL_TEST_DATABASE_URL P1_TEST_DATABASE_URL; export FOLLOWUP_AUTOMATION_ENABLED=false; python tools/run_offline_tests.py'",
+    "restartPolicyType": "NEVER"
   }
 }
