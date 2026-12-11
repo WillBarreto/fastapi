@@ -23,6 +23,7 @@ import time
 import html
 from manual_control import ManualControl, AutoReplySuppressed
 from crm_control import CrmControl, CrmConflict
+from contact_operations import ContactOperations
 from appointment_control import AppointmentControl, task_proposal
 from appointment_menu import send_menu, parse_payload
 from crm_lifecycle import explicit_lifecycle_intent
@@ -20778,6 +20779,7 @@ class AdminWhatsappState(Base):
 manual_control = ManualControl(Base, engine, Contact, Message, ContactFollowUpState)
 panel_security = PanelSecurity(Base, engine)
 crm_control = CrmControl(Base, manual_control, AdminPendingTask)
+contact_operations = ContactOperations(crm_control, get_note_value, set_note_value)
 appointment_control = AppointmentControl(crm_control, get_note_value, set_note_value, construir_contexto_comercial_desde_contacto)
 
 def _generation_contact(fn):
@@ -25955,6 +25957,8 @@ def procesar_mensaje_whatsapp_estructurado_real(
 
     estado_crm_admisiones = None
 
+    contact_operations.observe(contact, categoria_alcance)
+
     if categoria_alcance == "ADMISIONES":
         estado_crm_admisiones = (
             activar_crm_admisiones_si_elegible(
@@ -30676,16 +30680,16 @@ def construir_menu_tareas_pendientes(tareas):
     Construye un menú de tareas pendientes para el administrador.
     """
     if not tareas:
-        return "No hay conversaciones pendientes de confirmación en este momento."
+        return "No hay conversaciones pendientes de atención en este momento."
 
     lineas = []
 
     total = len(tareas)
 
     if total == 1:
-        lineas.append("Tienes 1 conversación pendiente de confirmación:\n")
+        lineas.append("Tienes 1 conversación pendiente de atención:\n")
     else:
-        lineas.append(f"Tienes {total} conversaciones pendientes de confirmación:\n")
+        lineas.append(f"Tienes {total} conversaciones pendientes de atención:\n")
 
     for idx, tarea in enumerate(tareas, start=1):
         phone = tarea.prospect_phone or "Teléfono no disponible"
@@ -30694,7 +30698,7 @@ def construir_menu_tareas_pendientes(tareas):
             ultimo_mensaje = ultimo_mensaje[:120] + "..."
 
         lineas.append(f"{idx}) {phone}")
-        lineas.append(f"Último mensaje: {ultimo_mensaje}")
+        lineas.append(f"Mensaje que originó la tarea: {ultimo_mensaje}")
         lineas.append("")
 
     lineas.append("Responde con el número de la conversación que deseas atender.")
@@ -33553,7 +33557,9 @@ def procesar_respuesta_admin(db: Session, from_number: str, mensaje_admin: str):
             "Comandos disponibles:\n\n"
             "pendientes - mostrar conversaciones pendientes\n"
             "menu - volver al menú de pendientes\n"
-            "cancelar - cancelar la selección actual\n"
+            "salir / cancelar - salir sin cerrar la tarea\n"
+            "dejar pendiente - conservar la tarea y salir\n"
+            "cerrar sin responder - abrir los controles del panel\n"
             "ayuda - mostrar esta ayuda\n\n"
             "Para responder a un prospecto, primero seleccione "
             "su conversación y después escriba la instrucción."
@@ -33604,6 +33610,7 @@ def procesar_respuesta_admin(db: Session, from_number: str, mensaje_admin: str):
     if mensaje_admin_normalizado in {
         "cancelar",
         "salir",
+        "dejar pendiente",
     }:
 
         limpiar_seleccion_admin_persistente(
@@ -33618,8 +33625,9 @@ def procesar_respuesta_admin(db: Session, from_number: str, mensaje_admin: str):
         resultado = enviar_respuesta_twilio(
             from_number,
             (
-                "Selección cancelada.\n\n"
-                + menu
+                "Saliste de la selección. La tarea sigue pendiente. "
+                "No se envió ningún mensaje al contacto. "
+                "Escribe pendientes cuando quieras volver."
             ),
         )
 
@@ -33713,14 +33721,16 @@ def procesar_respuesta_admin(db: Session, from_number: str, mensaje_admin: str):
                 )
 
                 respuesta_admin = (
-                    f"Seleccionaste al prospecto "
+                    f"Seleccionaste el contacto "
                     f"{tarea.prospect_phone}.\n\n"
-                    "Último mensaje del prospecto:\n"
+                    "Mensaje que originó la tarea:\n"
                     f"{tarea.trigger_message or ''}\n\n"
                     "Ahora escribe la instrucción que deseas "
                     "que el sistema procese para esta conversación.\n\n"
-                    "Para cancelar, escribe:\n"
-                    "cancelar"
+                    "Para conservar la tarea y salir, escribe: dejar pendiente.\n"
+                    "Para cerrar sin enviar mensajes, usa el botón Cerrar sin responder del panel:\n"
+                    "https://fastapi-production-efb5.up.railway.app/panel/conversations/"
+                    + tarea.prospect_phone.replace("+", "%2B")
                 )
 
                 proposal = task_proposal(tarea)
@@ -33837,6 +33847,12 @@ Te muestro nuevamente el menú actualizado:
 
         print(f"⚠️ Contacto pendiente no encontrado: {resultado}")
         return {"status": "admin_contact_not_found"}
+
+    if mensaje_admin_normalizado == 'cerrar sin responder':
+        enviar_respuesta_twilio(from_number,
+            'Revisa la tarea y pulsa Cerrar sin responder en el panel. No se ha cerrado ni enviado nada al contacto: '
+            'https://fastapi-production-efb5.up.railway.app/panel/conversations/' + tarea.prospect_phone.replace('+', '%2B'))
+        return {'status': 'admin_task_close_panel', 'task_id': tarea.id}
 
     return procesar_tarea_admin_seleccionada(db, contact, tarea, from_number, mensaje_limpio)
 
@@ -36371,6 +36387,7 @@ async def view_full_conversation(
         </div>
         """)
 
+    html_parts.append(contact_operations.render(db, contact, telefono_url))
     html_parts.append(crm_control.render(db, contact, telefono_url))
     html_parts.append(appointment_control.render(db, contact, telefono_url))
 
@@ -36534,6 +36551,35 @@ def aplicar_memoria_manual(db, contact, memoria):
     if resumen:
         set_note_value(contact, "RESUMEN_RELACION", resumen)
     # Suggested stages remain evidence; they cannot confirm visits, prices or appointments.
+
+
+def apply_contact_operation(phone_number, request, db, action, expected, reason, category='', task_id=None):
+    from fastapi.responses import RedirectResponse
+    number = phone_number.replace('whatsapp:', '')
+    contact = db.query(Contact).filter_by(phone_number=number).first()
+    if contact is None:
+        raise HTTPException(404, 'Contacto no encontrado')
+    contact_id = contact.id
+    db.rollback()
+    try:
+        contact_operations.apply(contact_id, request.state.admin_actor, action, expected, reason, category, task_id)
+    except CrmConflict as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return RedirectResponse('/panel/conversations/' + number.replace('+', '%2B'), status_code=303)
+
+
+@app.post('/panel/conversations/{phone_number}/category')
+def classify_contact_from_panel(phone_number: str, request: Request, category: str = Form(...),
+                                reason: str = Form(...), expected: str = Form(...), db: Session = Depends(get_db)):
+    return apply_contact_operation(phone_number, request, db, 'category', expected, reason, category=category)
+
+
+@app.post('/panel/conversations/{phone_number}/task-close')
+def close_task_from_panel(phone_number: str, request: Request, task_id: int = Form(...),
+                          reason: str = Form(...), expected: str = Form(...), db: Session = Depends(get_db)):
+    return apply_contact_operation(phone_number, request, db, 'close', expected, reason, task_id=task_id)
 
 
 @app.post("/panel/conversations/{phone_number}/crm")
