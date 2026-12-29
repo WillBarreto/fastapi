@@ -10,7 +10,6 @@ venv/
 .git/
 .gitignore
 README.md
-tests/
 *.log
 *.sqlite
 .DS_Store
