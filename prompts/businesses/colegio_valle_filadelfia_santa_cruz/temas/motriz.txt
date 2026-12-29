@@ -76,3 +76,8 @@ Después de explicar, debes cerrar con una pregunta que mantenga la conversació
 Ejemplo:
 
 "¿Qué le parece este enfoque de actividad física en nuestro colegio?"
+
+
+[RESPUESTA_BREVE]
+Para fortalecer el desarrollo físico trabajamos la coordinación, la fuerza, el equilibrio y el control corporal.
+[/RESPUESTA_BREVE]

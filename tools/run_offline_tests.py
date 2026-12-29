@@ -13,7 +13,7 @@ import json
 if __name__ == '__main__':
     root = Path(__file__).resolve().parents[1]
     tests = sorted((root / 'tests').glob('test_*.py'))
-    required = {'test_crm_lifecycle.py', 'test_manual_control.py',
+    required = {'test_admissions.py', 'test_crm_lifecycle.py', 'test_manual_control.py',
                 'test_manual_integration.py', 'test_p1_conversation.py',
                 'test_p1_log_regressions.py', 'test_p1_persistence.py'}
     if not required.issubset({test.name for test in tests}):

@@ -10,7 +10,7 @@ from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 CHOICES = {
     'EN_CALIFICACION': ('En calificación', 'IDENTIFICACION_INTERES', 'OBTENER_AREA_INTERES'),
     'PROSPECTO_INFORMADO': ('Información básica entregada', 'INVITACION_VISITA', 'OBTENER_DECISION_VISITA'),
-    'COSTOS_PRESENTADOS': ('Precio informado · sin respuesta ni seguimiento', 'SEGUIMIENTO', 'ESPERAR_REACTIVACION_PROSPECTO'),
+    'COSTOS_PRESENTADOS': ('Precios otorgados', 'SEGUIMIENTO', 'ESPERAR_REACTIVACION_PROSPECTO'),
     'PENDIENTE_DE_AGENDAR': ('Pendiente de revisar agenda / definir visita', 'NEGOCIACION_CITA', 'ESPERAR_REACTIVACION_PROSPECTO'),
     'VISITA_NO_ASISTIO': ('No asistió · pendiente de reprogramar', 'SEGUIMIENTO_VISITA', 'ESPERAR_REACTIVACION_PROSPECTO'),
     'VISITA_REALIZADA': ('Visita realizada · confirmada por el colegio', 'SEGUIMIENTO_VISITA', 'ESPERAR_REACTIVACION_PROSPECTO'),
@@ -74,6 +74,7 @@ class CrmControl:
                 for key in APPOINTMENT_KEYS:
                     set_note(contact, key, '')
                 label, stage, objective = CHOICES[status]
+                set_note(contact, "PRECIO_CRM", "")
                 contact.status = status
                 for key, value in {
                     'ETAPA_CONVERSACIONAL': stage, 'OBJETIVO_PENDIENTE': objective,

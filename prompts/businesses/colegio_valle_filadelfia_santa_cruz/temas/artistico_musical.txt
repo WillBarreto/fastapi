@@ -88,3 +88,8 @@ Después de explicar, debes cerrar con una pregunta que mantenga la conversació
 Ejemplo:
 
 "¿Qué le parece este manejo respecto a lo artístico musical?"
+
+
+[RESPUESTA_BREVE]
+En el área artística, todos los alumnos participan en la formación musical con violín mediante el método Suzuki.
+[/RESPUESTA_BREVE]

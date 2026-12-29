@@ -68,12 +68,22 @@ class LogRegressions(unittest.TestCase):
         d=self.decide({'intencion_principal':'PEDIR_INFORMES'},'No tengo referencias')
         self.assertNotEqual(d['accion'],'PEDIR_REFERENCIA')
         self.assertTrue(d['datos_detectados']['referencia_ya_respondida'])
-    def generate(self,text,flag=False):
+    def generate(self,text,flag=False,action='RESPONDER_TEMA'):
         self.n['os']=NS(getenv=lambda key:'offline-placeholder')
         self.n['genai']=NS(configure=lambda **kw:None, types=NS(GenerationConfig=lambda **kw:kw))
         self.n['generar_con_gemini_con_fallback']=lambda *a,**kw:(NS(text=text),'stub')
         return self.n['generar_respuesta_final_estructurada']('Necesito orientación',{},
-            {'accion':'RESPONDER_TEMA','datos_detectados':{'referencia_ya_respondida':flag}}, {})
+            {'accion':action,'datos_detectados':{'referencia_ya_respondida':flag}}, {})
+    def test_math_reasoning_and_visit_invitation(self):
+        reply = 'En Primaria trabajamos el razonamiento abstracto con juegos de lógica. ¿Le gustaría agendar una visita?'
+        r = self.generate(reply)
+        self.assertFalse(r['uso_fallback_seguro'],r)
+        r = self.generate('Mi razonamiento interno es el siguiente. ¿Le gustaría agendar una visita?')
+        self.assertTrue(any('CONTENIDO_INTERNO' in e for e in r['errores_validacion']))
+        r = self.generate('Trabajamos con juegos de lógica. ¿Es el enfoque que busca?',action='PROFUNDIZAR_AREA_INTERES')
+        self.assertIn('visita',r['respuesta'])
+        self.assertEqual(r['tipo_respuesta'], 'FICHA_COLEGIO')
+        self.assertNotIn('juegos', r['respuesta'])
     def test_complete_correspondiente_ending_is_accepted(self):
         r=self.generate('Con gusto podemos brindarle la atención correspondiente.')
         self.assertFalse(r['uso_fallback_seguro'],r)

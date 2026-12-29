@@ -78,3 +78,8 @@ Después de explicar, debes cerrar con una pregunta que mantenga la conversació
 Ejemplo:
 
 "¿Qué es lo que más le interesa fortalecer en el desarrollo emocional de su hijo(a)?"
+
+
+[RESPUESTA_BREVE]
+Acompañamos de cerca a cada alumno con límites claros y disciplina formativa para que desarrolle seguridad y autocontrol.
+[/RESPUESTA_BREVE]

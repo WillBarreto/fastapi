@@ -1775,6 +1775,17 @@ def aplicar_candado_progreso_comercial(
     # profundización ya prevista por el embudo.
     # ========================================================
 
+    if (accion_original in acciones_blandas_embudo
+            and contexto.get("objetivo_pendiente") == "OBTENER_AREA_INTERES"
+            and relacion_objetivo == "RESPONDE_OBJETIVO"
+            and decision_segura.get("datos_detectados", {}).get("area_interes_confirmada_en_turno")
+            and decision_segura.get("zona_validada") and nivel_piso in (40, 50)
+            and not solicitud_costos_explicita and not solicitud_cita_explicita
+            and not decision_segura.get("requiere_admin")):
+        decision_segura.update(accion="PROFUNDIZAR_AREA_INTERES",
+                               motivo="Área elegida tras el método. Usar ficha e invitar al campus.")
+        return decision_segura
+
     if (
         accion_original
         == "PROFUNDIZAR_AREA_INTERES"
@@ -10277,7 +10288,20 @@ def aplicar_reglas_negocio_estructuradas(
         decision["datos_detectados"]["requiere_admin_contextual"] = True
         return decision
 
-    if pausa_comercial_explicita:
+    # Una dificultad para acudir puede coexistir con una pregunta vigente.
+    # El flujo normal conserva los controles de zona, nivel, visita y tarifa.
+    precio_solicitado_ahora = (
+        analisis_seguro.get("pide_costos")
+        and analisis_seguro.get("intencion_principal") == "PEDIR_COSTOS"
+        and not analisis_seguro.get("pausa_conversacion")
+        and zona_validada
+        and {"RECIBIO_PRESENTACION_VALOR", "RECIBIO_EXPLICACION_METODO"} <= hitos_actuales
+        and "RECIBIO_COSTOS" not in hitos_actuales
+        and re.search(r"\b(?:indicarme|compartirme|pasarme|darme|me indica|me comparte|me da|cuanto cuesta)\b",
+                      normalizar_texto_geografico(mensaje_usuario))
+        and not detectar_pausa_conversacion_simple(mensaje_usuario)
+    )
+    if pausa_comercial_explicita and not precio_solicitado_ahora:
 
         decision.update({
             "accion": "SEGUIMIENTO",
@@ -13066,9 +13090,9 @@ def construir_plan_respuesta_estructurada(
                     "relacionada con el interés expresado."
                 ),
                 (
-                    "Una pregunta abierta breve que permita "
-                    "confirmar si esa propuesta responde a "
-                    "lo que la familia busca."
+                    "Después de responder brevemente para cada alumno, cerrar con una sola "
+                    "pregunta para agendar una visita presencial al campus. No pedir otra "
+                    "confirmación de interés ni ofrecer más explicaciones por chat."
                 ),
             ],
             "no_debe_incluir": (
@@ -13808,6 +13832,14 @@ def construir_plan_respuesta_estructurada(
 
     return plan
 
+def contiene_invitacion_visita(texto: str) -> bool:
+    preguntas = re.findall(r"¿([^?]+)\?", texto or "")
+    return len(preguntas) == 1 and bool(re.search(
+        r"\b(?:visita|visitarnos|agendar una cita|conocer el campus)\b",
+        normalizar_texto_geografico(preguntas[0]),
+    ))
+
+
 def generar_respuesta_final_estructurada(
     mensaje_usuario: str,
     analisis: Dict[str, Any],
@@ -13903,6 +13935,11 @@ def generar_respuesta_final_estructurada(
     # ========================================================
 
     datos_respuesta = decision_segura.get("datos_detectados") or {}
+    import admissions
+    if accion == "INVITAR_CITA" and datos_respuesta.get("retorno_precios"):
+        resultado.update(generada=True, respuesta=admissions.INVITE,
+                         tipo_respuesta="VISITA_RETORNO", uso_fallback_seguro=False)
+        return resultado
     if (
         accion == "RESPONDER_TEMA"
         and isinstance(datos_respuesta, dict)
@@ -13919,6 +13956,14 @@ def generar_respuesta_final_estructurada(
             "tipo_respuesta": "DETALLE_COSTOS_RESERVADO_VISITA",
         })
         return resultado
+
+    if accion in {"PROFUNDIZAR_AREA_INTERES", "RESPONDER_TEMA"}:
+        tema = analisis_seguro.get("tema_interes") or datos_respuesta.get("area_interes_confirmada_en_turno")
+        if accion == "PROFUNDIZAR_AREA_INTERES" or tema in admissions.TOPICS:
+            texto = admissions.guidance(mensaje, tema, accion == "PROFUNDIZAR_AREA_INTERES")
+            resultado.update(generada=True, respuesta=texto, tipo_respuesta="FICHA_COLEGIO",
+                             uso_fallback_seguro=texto == admissions.INVITE)
+            return resultado
 
     if accion == "RESPONDER_SALUDO":
         respuesta_saludo = (
@@ -15031,7 +15076,10 @@ def generar_respuesta_final_estructurada(
         ]
 
         for frase in frases_prohibidas:
-            if frase in texto_normalizado:
+            candidato = texto_normalizado
+            if frase == "razonamiento":
+                candidato = re.sub(r"\brazonamiento (?:abstracto|logico(?: matematico)?|matematico)\b", "", candidato)
+            if frase in candidato:
                 errores.append(
                     f"CONTENIDO_INTERNO:{frase}"
                 )
@@ -15614,6 +15662,14 @@ def generar_respuesta_final_estructurada(
         indent=2,
     )
 
+    if accion in {"PRESENTAR_PROPUESTA_VALOR", "EXPLICAR_METODO_FILADELFIA"}:
+        try:
+            referencia = (admissions.BASE / 'negocio/propuesta_valor.txt').read_text(encoding='utf8')
+        except (OSError, UnicodeError):
+            referencia = ""
+        plan_seguro = dict(plan_seguro, referencia_institucional=referencia,
+            regla_fuente="Usar únicamente hechos documentados en el plan y en la referencia del colegio. Respetar la etapa y la pregunta final del plan.")
+
     plan_json = json.dumps(
         plan_seguro,
         ensure_ascii=False,
@@ -16088,6 +16144,17 @@ def procesar_mensaje_prospecto_estructurado(
             analisis=analisis,
             contexto_comercial=contexto_comercial,
         )
+
+        import admissions
+        if (getattr(contact, 'status', '') == 'COSTOS_PRESENTADOS'
+                and get_note_value(contact, 'CONTACT_CATEGORY') == 'ADMISIONES'
+                and 'ACEPTO_VISITA' not in (contexto_comercial or {}).get('hitos_comerciales', [])
+                and admissions.revisit(get_note_value(contact, 'PRECIO_CRM'), cargar_configuracion_precios(),
+                                       obtener_niveles_costos_solicitados(analisis, decision),
+                                       mensaje, analisis, decision)):
+            decision.update(accion='INVITAR_CITA', puede_compartir_costos=False,
+                            motivo='Retorno tras precios sin respuesta. Invitar al campus.',
+                            datos_detectados={'retorno_precios': True})
 
         plan_respuesta = (
             construir_plan_respuesta_estructurada(
@@ -17642,6 +17709,10 @@ def calcular_transicion_comercial_post_envio(
             ),
         })
 
+        if contiene_invitacion_visita(resultado_seguro.get("respuesta_generada")):
+            transicion["etapa_conversacional"] = "INVITACION_VISITA"
+        if "RECIBIO_COSTOS" in hitos_previos:
+            transicion["estado_comercial"] = "COSTOS_PRESENTADOS"
         agregar_hito(
             "RECIBIO_RESPUESTA_PERSONALIZADA"
         )
@@ -17673,6 +17744,9 @@ def calcular_transicion_comercial_post_envio(
         })
 
     elif accion == "RESPONDER_COSTOS":
+        if (resultado_seguro.get("generacion_respuesta") or {}).get("uso_fallback_seguro"):
+            transicion.update(transicion_aplicable=False, motivo="No se proporcionaron precios.")
+            return transicion
 
         datos_decision_costos = decision.get(
             "datos_detectados",
@@ -17958,7 +18032,8 @@ def calcular_transicion_comercial_post_envio(
             ),
         
             "PROFUNDIZAR_AREA_INTERES": (
-                "OBTENER_CONFIRMACION_INTERES"
+                "OBTENER_DECISION_VISITA" if transicion["etapa_conversacional"] == "INVITACION_VISITA"
+                else "OBTENER_CONFIRMACION_INTERES"
             ),
         
             "INVITAR_CITA": (
@@ -21486,6 +21561,12 @@ def generar_followup_contextual_crm(
     if contact is None:
         return fallback
 
+    if estado_crm.current_objective == 'OBTENER_DECISION_VISITA':
+        import admissions
+        if numero_followup == 2:
+            return 'Podemos recibirle para que conozca el colegio. ¿Le comparto los horarios de visita disponibles?'
+        return admissions.REMINDERS[3] if numero_followup == 3 else fallback
+
     try:
         historial = (
             obtener_historial_completo_contacto(
@@ -21770,6 +21851,18 @@ def finalizar_ciclo_followup_sin_respuesta(
     estado_crm.followup_step = 3
     estado_crm.next_followup_at = None
 
+    import admissions
+    if estado_crm.active_goal == admissions.GOAL and estado_crm.journey_status == 'ACTIVE_CONVERSION':
+        contact = db.get(Contact, estado_crm.contact_id)
+        info = admissions.evidence(get_note_value(contact, 'PRECIO_CRM'))
+        estado_crm.active_goal_status = 'COMPLETED'
+        estado_crm.next_nurturing_at = None
+        if info.get('phase') == 'ACTIVE' and contact.status == 'COSTOS_PRESENTADOS':
+            info['phase'] = 'SILENT'
+            set_note_value(contact, 'PRECIO_CRM', json.dumps(info))
+            registrar_evento_followup_crm(db, estado_crm, 'PRICE_NO_REPLY',
+                reason='Informada, precios otorgados · sin respuesta')
+        return
     if (
         estado_crm.journey_status
         == "APPOINTMENT_CONFIRMED"
@@ -21936,6 +22029,24 @@ def programar_siguiente_followup_crm(
         estado_crm,
     )
 
+def seguimiento_comercial_valido(db, contact, state):
+    import admissions
+    if contact is None or contact.status in {'COMPETENCIA', 'DESCARTADO'}:
+        return False
+    if get_note_value(contact, 'CONTACT_CATEGORY') in {'OTROS', 'EMPLEO'}:
+        return False
+    if db.query(AdminPendingTask).filter_by(contact_id=contact.id, status='PENDIENTE').first():
+        return False
+    if contact.status != 'COSTOS_PRESENTADOS' and state.active_goal != admissions.GOAL:
+        return True
+    info = admissions.evidence(get_note_value(contact, 'PRECIO_CRM'))
+    return (state.active_goal == admissions.GOAL and contact.status == 'COSTOS_PRESENTADOS'
+            and state.current_objective == 'OBTENER_DECISION_VISITA'
+            and state.journey_status == 'ACTIVE_CONVERSION' and state.followup_step in (1, 2)
+            and get_note_value(contact, 'CONTACT_CATEGORY') == 'ADMISIONES'
+            and info.get('phase') == 'ACTIVE' and info.get('tariff') == admissions.tariff(cargar_configuracion_precios()))
+
+
 @_generation_followup
 def procesar_followup_estado_crm(
     db: Session,
@@ -21952,11 +22063,15 @@ def procesar_followup_estado_crm(
         return False
 
     db.refresh(estado_crm)
+    due = normalizar_datetime_utc(estado_crm.next_followup_at)
+    if due is None or due > datetime.now(timezone.utc):
+        return False
     contact_policy = db.query(Contact).filter_by(id=estado_crm.contact_id).first()
     if contact_policy:
         db.refresh(contact_policy)
     if contact_policy and (
-        contact_policy.status in {"COSTOS_PRESENTADOS", "DESCARTADO"}
+        contact_policy.status == "DESCARTADO"
+        or not seguimiento_comercial_valido(db, contact_policy, estado_crm)
         or get_note_value(contact_policy, "OBJETIVO_PENDIENTE") == "ESPERAR_REACTIVACION_PROSPECTO"
         or estado_crm.current_objective == "ESPERAR_REACTIVACION_PROSPECTO"
     ):
@@ -22215,8 +22330,10 @@ def procesar_followup_estado_crm(
     # GENERACIÓN
     # --------------------------------------------------------
 
+    import admissions
     mensaje_followup = (
-        generar_followup_contextual_crm(
+        admissions.REMINDERS[numero_followup] if estado_crm.active_goal == admissions.GOAL
+        else generar_followup_contextual_crm(
             db=db,
             contact=contact,
             estado_crm=estado_crm,
@@ -22277,7 +22394,7 @@ def procesar_followup_estado_crm(
         != snapshot_cycle_id
     )
 
-    if contexto_cambio:
+    if contexto_cambio or normalizar_datetime_utc(estado_crm.next_followup_at) != due:
 
         print(
             "🛑 FOLLOWUP OBSOLETO CANCELADO: "
@@ -22419,6 +22536,8 @@ def procesar_followup_estado_crm(
 
         followup_sigue_autorizado = bool(
             estado_guard is not None
+            and seguimiento_comercial_valido(db_guard, db_guard.get(Contact, contact.id), estado_guard)
+            and estado_guard.next_followup_at is None
             and estado_guard.automation_enabled
             and estado_guard.journey_status
             in journeys_con_followup_permitido
@@ -22454,8 +22573,7 @@ def procesar_followup_estado_crm(
 
             if estado_guard is not None:
 
-                estado_guard.next_followup_at = None
-
+                # La reserva anterior ya retiró su programación. Conservar la del turno nuevo.
                 registrar_evento_followup_crm(
                     db=db_guard,
                     estado_crm=estado_guard,
@@ -22620,7 +22738,6 @@ def procesar_followup_estado_crm(
             else None
         ),
         twilio_sid=twilio_sid,
-        origin="SISTEMA",
     )
 
     programar_siguiente_followup_crm(
@@ -23024,6 +23141,9 @@ def actualizar_crm_por_mensaje(
         )
 
         estado.last_inbound_at = timestamp
+        if estado.active_goal == 'VISITA_TRAS_PRECIOS':
+            estado.active_goal = ''
+            estado.active_goal_status = 'PAUSED'
 
         # Toda respuesta nueva invalida una ventana anterior.
         # La nueva transición decidirá posteriormente si debe
@@ -23066,6 +23186,8 @@ def sincronizar_crm_desde_transicion(
     db: Session,
     contact,
     transicion: Dict[str, Any],
+    precio_enviado="",
+    retorno_precios=False,
 ):
     """
     Replica en el CRM la posición comercial resultante
@@ -23166,11 +23288,44 @@ def sincronizar_crm_desde_transicion(
     # No existe follow-up ni contacto automático futuro.
     # --------------------------------------------------------
 
-    if estado_comercial != "DESCARTADO" and (
+    import admissions
+    quote = admissions.quote(cargar_configuracion_precios(), precio_enviado) if precio_enviado else ""
+    if precio_enviado or estado_comercial == "DESCARTADO":
+        set_note_value(contact, 'PRECIO_CRM', '')
+    if retorno_precios and estado_comercial == "COSTOS_PRESENTADOS":
+        info = admissions.evidence(get_note_value(contact, 'PRECIO_CRM'))
+        if info.get('phase') in ('SILENT', 'REPEAT'):
+            info['phase'] = 'REPEAT'
+            set_note_value(contact, 'PRECIO_CRM', json.dumps(info))
+    if (quote and transicion.get("accion") == "RESPONDER_COSTOS"
+            and estado_comercial == contact.status == "COSTOS_PRESENTADOS"
+            and etapa == 'INVITACION_VISITA' and objetivo == 'OBTENER_DECISION_VISITA'
+            and estado.last_inbound_at and estado.last_outbound_at
+            and normalizar_datetime_utc(estado.last_outbound_at) >= normalizar_datetime_utc(estado.last_inbound_at)
+            and journey_anterior != 'APPOINTMENT_CONFIRMED'
+            and get_note_value(contact, 'CONTACT_CATEGORY') == 'ADMISIONES'
+            and not db.query(AdminPendingTask).filter_by(contact_id=contact.id, status='PENDIENTE').first()
+            and not manual_control.snapshot(contact.id)['paused']
+            and not contacto_esta_bloqueado(db, contact.id)
+            and estado.automation_enabled and FOLLOWUP_AUTOMATION_MASTER_ENABLED):
+        set_note_value(contact, 'PRECIO_CRM', quote)
+        estado.active_goal = admissions.GOAL
+        estado.active_goal_status = 'ACTIVE'
+        estado.journey_status = 'ACTIVE_CONVERSION'
+        estado.next_nurturing_at = None
+        # Saltar la franja de siete minutos. Solo FOLLOWUP_SENT cuenta como envío.
+        programar_siguiente_followup_crm(db, estado, numero_enviado=1)
+        if not estado.next_followup_at or normalizar_datetime_utc(estado.next_followup_at) <= ahora:
+            estado.next_followup_at = None
+            estado.active_goal_status = 'PAUSED'
+        registrar_evento_followup_crm(db, estado, 'PRICE_WINDOW_OPENED',
+            reason='Precios enviados. Se omite el aviso de siete minutos.',
+            scheduled_for=estado.next_followup_at)
+    elif estado_comercial != "DESCARTADO" and (
         estado_comercial == "COSTOS_PRESENTADOS"
         or objetivo == "ESPERAR_REACTIVACION_PROSPECTO"
     ):
-        # An agreed wait or a price reference never opens a reminder campaign.
+        # Una corrección manual, una espera o un retorno sin cotización nueva no abre campaña.
         estado.active_goal_status = "PAUSED"
         estado.active_goal = ""
         estado.next_followup_at = None
@@ -27755,6 +27910,10 @@ def procesar_mensaje_whatsapp_estructurado_real(
                     transicion=(
                         resultado_transicion_post_envio
                     ),
+                    precio_enviado=(respuesta_bot if twilio_sid and accion_actual == "RESPONDER_COSTOS"
+                        and resultado_orquestador.get("generacion_respuesta", {}).get("tipo_respuesta")
+                        == "COSTOS_AUTORIZADOS_DETERMINISTAS" else ""),
+                    retorno_precios=bool((resultado_orquestador.get("decision", {}).get("datos_detectados") or {}).get("retorno_precios")),
                 )
             )
             
@@ -36388,6 +36547,12 @@ async def view_full_conversation(
         """)
 
     html_parts.append(contact_operations.render(db, contact, telefono_url))
+    import admissions
+    estado_panel = obtener_estado_followup_crm(db, contact.id)
+    ultimo_evento = (db.query(FollowUpEvent).filter_by(contact_id=contact.id)
+        .order_by(FollowUpEvent.id.desc()).first())
+    html_parts.append(admissions.panel(contact.status, get_note_value(contact, "CONTACT_CATEGORY"),
+        get_note_value(contact, "PRECIO_CRM"), estado_panel, LOCAL_TZ, ultimo_evento))
     html_parts.append(crm_control.render(db, contact, telefono_url))
     html_parts.append(appointment_control.render(db, contact, telefono_url))
 

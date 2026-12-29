@@ -15,6 +15,23 @@ class ConversationRules(unittest.TestCase):
         return self.n["aplicar_reglas_negocio_estructuradas"](
             analysis, self.contact, message, self.context if context is None else context)
 
+    def test_visit_difficulty_does_not_hide_current_tuition_request(self):
+        data = dict(pide_costos=True, intencion_principal='PEDIR_COSTOS',
+                    desistimiento_temporal=True, pausa_conversacion=False, nivel='Primaria')
+        decision = self.decide(data, 'Me es muy complicado por el momento, si pudiera indicarme costos por favor')
+        self.assertEqual(decision['accion'], 'RESPONDER_COSTOS')
+        decision = self.decide(dict(data, pausa_conversacion=True), 'Después les aviso si pueden indicarme costos')
+        self.assertEqual(decision['accion'], 'SEGUIMIENTO')
+
+    def test_area_invitation_is_not_acceptance(self):
+        for text, expected in [('¿Le gustaría agendar una visita?', 'OBTENER_DECISION_VISITA'),
+                               ('¿Es lo que busca?', 'OBTENER_CONFIRMACION_INTERES')]:
+            t = self.n['calcular_transicion_comercial_post_envio'](
+                {'analisis': {}, 'decision': {'accion':'PROFUNDIZAR_AREA_INTERES'},
+                 'respuesta_generada': text}, self.context)
+            self.assertEqual(t['objetivo_pendiente'], expected)
+            self.assertNotIn('ACEPTO_VISITA', t['hitos_comerciales'])
+
     def test_known_zone_pre_kinder_does_not_restart_zone(self):
         d = self.decide({"fecha_nacimiento_iso": "2024-06-15", "edad_alumno": 2,
                          "nivel": "Kínder", "pide_costos": True}, "¿Y la colegiatura?")

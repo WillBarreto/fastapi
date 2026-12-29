@@ -77,3 +77,8 @@ Después de explicar, debes cerrar con una pregunta que mantenga la conversació
 Ejemplo:
 
 "¿Qué le parece esto para que su hijo(a) desarrolle mayor seguridad y agilidad en matemáticas?"
+
+
+[RESPUESTA_BREVE]
+En matemáticas combinamos ejercicios de lógica y aritmética mental. Con Knotion, los ejercicios se adaptan al nivel de cada alumno y refuerzan los temas que le cuestan más trabajo.
+[/RESPUESTA_BREVE]
