@@ -100,13 +100,12 @@ se informó precio); no registra aceptación. Las consultas explícitas de visit
 cita o recorrido no entran a la respuesta determinista de horarios escolares.
 La clasificación/redacción final de esas consultas aún depende del motor existente.
 
-Al sincronizar una transición con COSTOS_PRESENTADOS o espera explícita de
-reactivación del prospecto, no se programa follow-up ni nurturing. El ejecutor
-vuelve a comprobar el estado actual del contacto antes de generar un seguimiento,
-incluso si había una programación antigua. No se reclasifican conversaciones
-históricas ni se infiere falta de recursos por silencio. El estado de precio
-manual requiere un hito registrado y último mensaje saliente; no certifica por sí
-solo cuál fue el mensaje exacto que comunicó el precio.
+La espera explícita y la corrección manual de precios mantienen suspendidos los
+seguimientos. La única excepción para COSTOS_PRESENTADOS es una cotización
+nueva de admisiones con tarifa verificable y SID, sujeta a los controles de
+automatización. Ver [política de admisiones](admisiones-diciembre.md).
+El estado de precio manual requiere un hito registrado y último mensaje saliente.
+Por sí solo no indica qué mensaje comunicó el precio.
 
 Validación del candidato: 56 pruebas P1 y 33 de control/integración aprobadas
 localmente. Las 33 se repitieron con PostgreSQL 17.12 desechable: 27 usan

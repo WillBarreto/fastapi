@@ -45,6 +45,114 @@ class Integration(unittest.TestCase):
             status='PENDIENTE',trigger_message='Solicitud administrativa',bot_response='Revisión humana')
         self.db.add(task);self.db.commit();return task
 
+    def test_price_stops_on_new_inbound(self):
+        self.price_path('incoming')
+
+    def test_price_stops_on_admin_review(self):
+        self.price_path('admin')
+
+    def test_price_stops_on_reclassification(self):
+        self.price_path('category')
+
+    def test_price_two_reminders_and_silent_close(self):
+        self.price_path(None)
+
+    def price_path(self, interrupt):
+        from datetime import datetime, timezone, timedelta
+        import admissions
+        m, db, contact = self.m, self.db, self.contact
+        class Clock(datetime):
+            instant = datetime(2026, 12, 28, 16, 13, tzinfo=timezone.utc)
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz) if tz else cls.instant.replace(tzinfo=None)
+        with patch.object(m,'datetime',Clock), patch.object(m,'FOLLOWUP_AUTOMATION_MASTER_ENABLED',True), \
+             patch.object(m,'CRM_FOLLOWUP_PRE_SEND_GRACE_SECONDS',0), \
+             patch.object(m,'enviar_respuesta_twilio',return_value='✅ SID: SMtest') as send:
+            m.contact_operations.observe(contact,'ADMISIONES')
+            row = m.ContactFollowUpState(contact_id=contact.id, prospect_phone=contact.phone_number,
+                automation_enabled=True, journey_status='ACTIVE_CONVERSION', active_goal_status='ACTIVE',
+                last_inbound_at=Clock.instant-timedelta(minutes=1), last_outbound_at=Clock.instant)
+            db.add(row)
+            decision = {'accion':'RESPONDER_COSTOS','datos_detectados':{'niveles_costos':['Primaria','Kínder']},
+                        'puede_compartir_costos':True}
+            gen = m.generar_respuesta_final_estructurada('Costos',{},decision,{})
+            text = gen['respuesta']
+            self.assertIn('$5,300',text)
+            self.assertIn('$3,800',text)
+            db.add(m.Message(contact_id=contact.id,direction='outgoing',content=text,timestamp=Clock.instant))
+            db.commit()
+            transition = m.persistir_transicion_comercial_post_envio(db,contact,
+                dict(decision=decision,analisis={},generacion_respuesta=gen,respuesta_generada=text))
+            m.sincronizar_crm_desde_transicion(db,contact,transition,precio_enviado=text)
+            self.assertFalse(m.procesar_followup_estado_crm(db,row))
+            send.assert_not_called()
+            for i, due in enumerate(['2026-12-28 20:13','2026-12-29 14:42'],1):
+                self.assertIsNotNone(row.next_followup_at, (transition,contact.status,contact.notes))
+                Clock.instant=m.normalizar_datetime_utc(row.next_followup_at)
+                self.assertEqual(Clock.instant.strftime('%Y-%m-%d %H:%M'),due)
+                if interrupt and i == 2:
+                    if interrupt == 'incoming':
+                        m.save_message(db,contact.id,'incoming','Gracias')
+                    elif interrupt == 'admin':
+                        self.generic_task()
+                    else:
+                        m.set_note_value(contact,'CONTACT_CATEGORY','OTROS')
+                        db.commit()
+                    self.assertFalse(m.procesar_followup_estado_crm(db,row))
+                    self.assertEqual(send.call_count,1)
+                    self.assertIsNone(row.next_followup_at)
+                    self.assertNotIn('SILENT',m.get_note_value(contact,'PRECIO_CRM'))
+                    return
+                send.return_value='✅ SID: SMstep'+str(i)
+                self.assertTrue(m.procesar_followup_estado_crm(db,row))
+                self.assertEqual(send.call_count,i)
+            self.assertIsNone(row.next_followup_at)
+            self.assertIsNone(row.next_nurturing_at)
+            raw=m.get_note_value(contact,'PRECIO_CRM')
+            self.assertIn('sin respuesta',admissions.panel(contact.status,'ADMISIONES',raw,row,m.LOCAL_TZ))
+            self.assertFalse(m.procesar_followup_estado_crm(db,row))
+            self.assertEqual(send.call_count,2)
+            for level, expected in [('Primaria',True),('Secundaria',False)]:
+                self.assertEqual(admissions.revisit(raw,m.cargar_configuracion_precios(),[level],
+                    'Costos',{'pide_costos':True},decision),expected)
+
+    def test_followup_chain_records_and_schedules_all_three(self):
+        from datetime import datetime, timezone, timedelta
+        m = self.m
+        class Clock(datetime):
+            instant = datetime(2026, 12, 24, 20, 11, tzinfo=timezone.utc)
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz) if tz else cls.instant.replace(tzinfo=None)
+        db = self.db
+        cid = self.contact.id
+        with patch.object(m, 'datetime', Clock), patch.object(m, 'FOLLOWUP_AUTOMATION_MASTER_ENABLED', True), \
+             patch.object(m, 'CRM_FOLLOWUP_PRE_SEND_GRACE_SECONDS', 0), \
+             patch.object(m, 'generar_followup_contextual_crm', return_value='Seguimiento de prueba'), \
+             patch.object(m, 'enviar_respuesta_twilio', side_effect=['✅ SID: SMtest'+str(i) for i in range(1,4)]) as send:
+            row = m.ContactFollowUpState(contact_id=cid, prospect_phone=self.contact.phone_number,
+                automation_enabled=True, journey_status='ACTIVE_CONVERSION', active_goal_status='ACTIVE',
+                active_goal='CONDUCIR_A_CITA', current_objective='OBTENER_CONFIRMACION_INTERES',
+                last_inbound_at=Clock.instant-timedelta(minutes=8), last_outbound_at=Clock.instant-timedelta(minutes=7),
+                followup_step=0, next_followup_at=Clock.instant)
+            db.add(row)
+            db.add(m.Message(contact_id=cid, direction='outgoing', content='Pregunta', timestamp=row.last_outbound_at))
+            db.commit()
+            for step, due in enumerate(['2026-12-25 00:11','2026-12-25 18:33',None], 1):
+                self.assertTrue(m.procesar_followup_estado_crm(db,row))
+                db.refresh(row)
+                self.assertEqual(send.call_count,step)
+                self.assertEqual(row.followup_step,step)
+                event = db.query(m.FollowUpEvent).filter_by(contact_id=cid,event_type='FOLLOWUP_SENT',step_number=step).one()
+                self.assertEqual(event.twilio_sid,'SMtest'+str(step))
+                self.assertEqual(db.query(m.manual_control.Origin).filter_by(message_id=event.message_id).one().origin,'SISTEMA')
+                if due:
+                    self.assertEqual(m.normalizar_datetime_utc(row.next_followup_at).strftime('%Y-%m-%d %H:%M'),due)
+                    Clock.instant=m.normalizar_datetime_utc(row.next_followup_at)
+            self.assertIsNone(row.next_followup_at)
+            self.assertEqual(row.journey_status,'NURTURING')
+
     def test_category_independent_of_appointment_and_manual_precedence(self):
         m=self.m;self.prepare_appointment();task=self.proposal()
         before_status=self.contact.status;before_date=m.get_note_value(self.contact,'FECHA_CITA')

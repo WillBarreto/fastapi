@@ -98,3 +98,8 @@ Después de explicar, debes cerrar con una pregunta que mantenga la conversació
 Ejemplo:
 
 "¿Qué le parece esto en cuanto al uso de tecnología en la educación de su hijo(a)?"
+
+
+[RESPUESTA_BREVE]
+Entendemos su inquietud sobre las pantallas. El iPad se utiliza con un propósito educativo y con supervisión.
+[/RESPUESTA_BREVE]
